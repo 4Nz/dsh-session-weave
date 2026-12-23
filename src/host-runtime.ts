@@ -1,0 +1,381 @@
+import { join } from "node:path";
+import { resolveDshHome } from "@deepseek-ai/dsh-home-paths";
+import { ConchSnapshotAdapter } from "./indexer/conch-adapter.js";
+import type { NativeSearchProvider } from "./indexer/search.js";
+import {
+  DshSessionIndexer,
+  type DshSessionEventLike,
+  type DshSessionHeaderLike,
+  type DshSessionQueryLike,
+  type DshWorkspaceRegistryLike,
+} from "./indexer/session-sync.js";
+import {
+  LlmSessionSummarizer,
+  type DshDefaultModelServiceLike,
+  type DshLlmServiceLike,
+} from "./services/llm-summarizer.js";
+import {
+  createManageSessionTagsTool,
+  createReadWeaveSessionTool,
+  type DshToolsServiceLike,
+} from "./services/reference-context.js";
+import { WeaveSettingsStore } from "./services/settings-store.js";
+import {
+  WeaveService,
+  type BackendMeta,
+  type WeaveEndpoint,
+  type WeaveResult,
+} from "./services/weave-service.js";
+import type { GraphStoreProvider } from "./store/graph-store.js";
+import { SqliteGraphStore } from "./store/sqlite-store.js";
+import { PLUGIN_VERSION } from "./version.js";
+import type { DshConnectionLike } from "./api.js";
+
+export interface WeavePluginConfig {
+  dbPath?: string;
+  settingsPath?: string;
+  conchDbPath?: string;
+  enableConchSync?: boolean;
+  enableL2Identifiers?: boolean;
+  defaultMaxReferences?: number;
+  hotReload?: boolean;
+  runtimeModulePath?: string;
+}
+
+export interface HostContextLike {
+  connection: DshConnectionLike;
+  sessionQuery?: DshSessionQueryLike;
+  workspaceRegistry?: DshWorkspaceRegistryLike;
+  sessionGraphStoreProvider?: GraphStoreProvider;
+  logger?: {
+    info?(...args: unknown[]): void;
+    warn?(...args: unknown[]): void;
+  };
+  provide?(name: string, value: unknown): void;
+  get?(name: string): unknown;
+  on?(event: string, listener: (...args: unknown[]) => void): () => void;
+  effect?(callback: () => void | (() => void | Promise<void>)): void;
+}
+
+export interface WeaveHostRuntime {
+  readonly service: WeaveService;
+  readonly ready: Promise<void>;
+  call(endpoint: WeaveEndpoint, payload: unknown): Promise<WeaveResult>;
+  dispose(): Promise<void>;
+}
+
+function extractHeaderFromSessionObj(session: unknown): DshSessionHeaderLike | null {
+  if (!session || typeof session !== "object") return null;
+  const s = session as Record<string, unknown>;
+  const header = (s.header && typeof s.header === "object" ? s.header : s) as Record<string, unknown>;
+  const id = typeof header.id === "string" ? header.id : typeof s.id === "string" ? s.id : "";
+  if (!id) return null;
+  return {
+    id,
+    cwd: typeof header.cwd === "string" ? header.cwd : undefined,
+    workspaceId: typeof header.workspaceId === "string" ? header.workspaceId : undefined,
+    parentSession: typeof header.parentSession === "string" ? header.parentSession : null,
+    origin: typeof header.origin === "string" ? header.origin : undefined,
+    forkSeq: typeof header.forkSeq === "number" ? header.forkSeq : undefined,
+    createdAt: typeof header.createdAt === "number" ? header.createdAt : undefined,
+    updatedAt: typeof header.updatedAt === "number" ? header.updatedAt : undefined,
+  };
+}
+
+/**
+ * 可热重载的 Host 运行时单元（由 tsdown 打包为单文件 ESM lib/host-runtime.js）。
+ * 代理壳 src/index.ts 在文件变更时调用旧实例 dispose() 后动态 import 新版本。
+ */
+export function createWeaveHostRuntime(
+  ctx: HostContextLike,
+  config: WeavePluginConfig = {},
+): WeaveHostRuntime {
+  const dshHome = resolveDshHome();
+  const dataDir = join(dshHome, "plugins", "session-weave");
+  const dbPath = config.dbPath ?? join(dataDir, "graph.db");
+  const settingsPath = config.settingsPath ?? join(dataDir, "settings.json");
+  const conchDbPath =
+    config.conchDbPath ?? join(dshHome, "agent-relay", "agent-relay.sqlite");
+
+  const settingsStore = new WeaveSettingsStore(settingsPath, {
+    ...(config.enableConchSync !== undefined ? { enableConchSync: config.enableConchSync } : {}),
+    ...(config.enableL2Identifiers !== undefined
+      ? { enableL2Identifiers: config.enableL2Identifiers }
+      : {}),
+  });
+
+  // v1 默认使用单文件 SQLite 派生库；后续自定义图库可通过 Cordis Provider 接入 GraphStore SPI
+  const store = new SqliteGraphStore(dbPath);
+  const customProvider =
+    typeof ctx.get === "function"
+      ? (ctx.get("sessionGraphStoreProvider") as GraphStoreProvider | undefined)
+      : undefined;
+  const backendMeta: BackendMeta = customProvider
+    ? {
+        backendId: customProvider.backendId,
+        displayName: `${customProvider.displayName} (SPI Provider detected; SQLite cache active)`,
+        isCustomProvider: true,
+      }
+    : {
+        backendId: "sqlite-v1",
+        displayName: "Built-in SQLite (node:sqlite)",
+        isCustomProvider: false,
+      };
+
+  const conchAdapter = new ConchSnapshotAdapter(conchDbPath, store);
+  const sessionIndexer = new DshSessionIndexer({
+    store,
+    settingsStore,
+    sessionQuery: ctx.sessionQuery,
+    workspaceRegistry: ctx.workspaceRegistry,
+  });
+
+  const nativeSearch: NativeSearchProvider | undefined = ctx.sessionQuery?.searchSessions
+    ? {
+        async searchSessions(query, limit) {
+          const rows = await ctx.sessionQuery!.searchSessions!(query, { limit });
+          return rows.map((r) => ({
+            sessionId: String(r.sessionId ?? r.id ?? ""),
+            workspaceId: typeof r.workspaceId === "string" ? r.workspaceId : undefined,
+            title: typeof r.title === "string" ? r.title : undefined,
+            snippet: typeof r.snippet === "string" ? r.snippet : undefined,
+            updatedAt: typeof r.updatedAt === "number" ? r.updatedAt : undefined,
+          }));
+        },
+      }
+    : undefined;
+
+  const llmSummarizer = new LlmSessionSummarizer({
+    store,
+    sessionQuery: ctx.sessionQuery,
+    getLlm: () =>
+      typeof ctx.get === "function"
+        ? (ctx.get("llm") as DshLlmServiceLike | undefined)
+        : undefined,
+    getDefaultModel: () =>
+      typeof ctx.get === "function"
+        ? (ctx.get("agentDefaultModel") as DshDefaultModelServiceLike | undefined)
+        : undefined,
+    getRecentTurns: () => settingsStore.get().llmSummaryTurns,
+  });
+
+  const service = new WeaveService({
+    store,
+    conchAdapter,
+    sessionIndexer,
+    settingsStore,
+    nativeSearch,
+    workspaceRegistry: ctx.workspaceRegistry,
+    llmSummarizer,
+    defaultMaxReferences: config.defaultMaxReferences ?? 3,
+    backendMeta,
+  });
+
+  const eventDisposers: Array<() => void> = [];
+
+  // 注册 L2 只读按需深读工具 `read_weave_session`（热重载时自动随 eventDisposers 注销释放）
+  let readToolRegistered = false;
+  try {
+    const toolsSvc =
+      typeof ctx.get === "function"
+        ? (ctx.get("tools") as DshToolsServiceLike | undefined)
+        : undefined;
+    if (toolsSvc && typeof toolsSvc.register === "function") {
+      const disposeReadTool = toolsSvc.register(
+        createReadWeaveSessionTool({
+          store,
+          settingsStore,
+          sessionQuery: ctx.sessionQuery,
+        }),
+      );
+      readToolRegistered = true;
+      if (typeof disposeReadTool === "function") eventDisposers.push(disposeReadTool);
+
+      const disposeTagsTool = toolsSvc.register(
+        createManageSessionTagsTool({
+          store,
+          settingsStore,
+        }),
+      );
+      if (typeof disposeTagsTool === "function") eventDisposers.push(disposeTagsTool);
+    }
+  } catch (err) {
+    ctx.logger?.warn?.("[session-weave] register read_weave_session skipped: %s", String(err));
+  }
+
+  if (typeof ctx.on === "function") {
+    // 监听真实宿主会话事件：
+    // - user/message: 标记活跃，立刻取消待触发的空闲概括计时器
+    // - turn/end / session/title: 防抖增量索引 + 按 llmIdleDelaySec 空闲后自动 LLM 概括
+    const offSessionEvent = ctx.on("session/event", (session, rawEvent) => {
+      const ev = rawEvent as DshSessionEventLike | undefined;
+      if (!ev) return;
+      const header = extractHeaderFromSessionObj(session);
+      if (!header) return;
+
+      if (ev.type === "user/message") {
+        llmSummarizer.markActive(header.id);
+        return;
+      }
+
+      if (ev.type !== "turn/end" && ev.type !== "session/title") return;
+      const titleHint =
+        ev.type === "session/title" && typeof ev.data?.title === "string"
+          ? ev.data.title
+          : undefined;
+      sessionIndexer.scheduleSessionRefresh(header, titleHint, 1500);
+
+      if (ev.type === "turn/end") {
+        const curSettings = settingsStore.get();
+        if (curSettings.enableLlmSummary) {
+          llmSummarizer.scheduleWhenIdle(header.id, curSettings.llmIdleDelaySec * 1000);
+        }
+      }
+    });
+    if (typeof offSessionEvent === "function") eventDisposers.push(offSessionEvent);
+
+    for (const wsEv of ["workspace/session-archived", "workspace/session-unarchived"]) {
+      const offWs = ctx.on(wsEv, () => {
+        const archivedSet = new Set<string>(ctx.workspaceRegistry?.archivedSessionIds ?? []);
+        try {
+          store.syncArchivedSessions(archivedSet);
+        } catch {
+          // Ignore if store not ready yet
+        }
+      });
+      if (typeof offWs === "function") eventDisposers.push(offWs);
+    }
+
+    // 分层按需引用注入：
+    // - 默认注入 L1 精简「关系 + AI 摘要 + 涉及文件」，模型需要代码/日志细节时再调用 `read_weave_session`
+    // - 若单张卡片切换为「全文」，同时透传规范 dsh-session mention 给外层官方 dsh-session-reference 注入完整对话快照
+    const offPreStep = ctx.on("agent/pre-step", async (payload, next) => {
+      const nextFn = next as (() => Promise<{ kind?: string; messages?: unknown[] }>) | undefined;
+      if (typeof nextFn !== "function") return;
+      const decision = await nextFn();
+      if (!decision || decision.kind === "reject" || !Array.isArray(decision.messages)) {
+        return decision;
+      }
+      const p = payload as { agent?: { id?: string; session?: { id?: string } } } | undefined;
+      const sid = p?.agent?.session?.id ?? p?.agent?.id ?? "";
+      if (!sid) return decision;
+      const patched = await service.applyStagedRefsToStepMessages(sid, decision.messages, {
+        hasReadTool: readToolRegistered,
+      });
+      if (patched === decision.messages) return decision;
+      return {
+        ...decision,
+        messages: patched,
+      };
+    });
+    if (typeof offPreStep === "function") eventDisposers.push(offPreStep);
+  }
+
+  let disposed = false;
+  let conchTimer: ReturnType<typeof setInterval> | null = null;
+  let reconcileTimer: ReturnType<typeof setInterval> | null = null;
+  let llmSweepHeartbeat: ReturnType<typeof setInterval> | null = null;
+  let lastSweepAt = Date.now();
+
+  const storeInitPromise = store.init();
+  const ready = storeInitPromise
+    .then(async () => {
+      if (disposed) return;
+      // 若旧版派生缓存版本低于 v5，自动无损重建一次以清理临时/后台无用工作区并刷新实体
+      const prevSync = store.getSyncState("dsh_sessions");
+      const prevVer = Number(prevSync?.cursor?.extractorVersion ?? 0);
+      if (prevVer < 5) {
+        await service.rebuildDerivedIndex();
+      } else {
+        // 1. 首次非阻塞会话回填（标题 + 原生谱系 + 规则实体）
+        await sessionIndexer.syncAllSessions();
+        if (disposed) return;
+
+        // 2. 首次 Conch 只读整表快照 diff
+        if (settingsStore.get().enableConchSync) {
+          await service.syncConch();
+        }
+      }
+      if (disposed) return;
+
+      conchTimer = setInterval(() => {
+        if (!disposed && settingsStore.get().enableConchSync) {
+          void service.syncConch();
+        }
+      }, 60_000);
+      conchTimer.unref?.();
+
+      // 定期对账归档与已删除会话（每 5 分钟）
+      reconcileTimer = setInterval(() => {
+        if (!disposed) void sessionIndexer.syncAllSessions();
+      }, 300_000);
+      reconcileTimer.unref?.();
+
+      // 定时低频空闲补漏心跳（每 60s 检查一次是否到达用户设定的 llmSweepIntervalMin，改配置即时生效）
+      llmSweepHeartbeat = setInterval(() => {
+        if (disposed) return;
+        const s = settingsStore.get();
+        if (!s.enableLlmSummary || s.llmSweepIntervalMin <= 0) return;
+        const intervalMs = s.llmSweepIntervalMin * 60_000;
+        if (Date.now() - lastSweepAt < intervalMs) return;
+        lastSweepAt = Date.now();
+        void llmSummarizer.runIdleSweep({
+          batchSize: 3,
+          minIdleMs: s.llmIdleDelaySec * 1000,
+          globalQuietMs: 30_000,
+        });
+      }, 60_000);
+      llmSweepHeartbeat.unref?.();
+
+      // 若已开启自动 LLM 概括，后台温和预热最近 8 条已空闲且未缓存的活跃会话（不阻塞启动）
+      if (settingsStore.get().enableLlmSummary) {
+        void llmSummarizer.warmupRecent(8).catch(() => undefined);
+      }
+
+      ctx.logger?.info?.("[session-weave] ready v%s (%s)", PLUGIN_VERSION, backendMeta.backendId);
+    })
+    .catch((err) => {
+      // 派生索引初始化异常绝不阻断 DSH 宿主启动
+      ctx.logger?.warn?.("[session-weave] startup degraded: %s", String(err));
+    });
+
+  return {
+    service,
+    ready,
+    async call(endpoint: WeaveEndpoint, payload: unknown): Promise<WeaveResult> {
+      await storeInitPromise;
+      return service.call(endpoint, payload);
+    },
+    async dispose(): Promise<void> {
+      if (disposed) return;
+      disposed = true;
+      if (conchTimer) {
+        clearInterval(conchTimer);
+        conchTimer = null;
+      }
+      if (reconcileTimer) {
+        clearInterval(reconcileTimer);
+        reconcileTimer = null;
+      }
+      if (llmSweepHeartbeat) {
+        clearInterval(llmSweepHeartbeat);
+        llmSweepHeartbeat = null;
+      }
+      llmSummarizer.dispose();
+      sessionIndexer.dispose();
+      for (const dispose of eventDisposers.reverse()) {
+        try {
+          dispose();
+        } catch {
+          // Ignore event cleanup error
+        }
+      }
+      try {
+        await storeInitPromise;
+      } catch {
+        // Ignore init error during teardown
+      }
+      await store.close();
+    },
+  };
+}

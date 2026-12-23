@@ -1,0 +1,22 @@
+# Changelog
+
+## 0.1.0
+
+### Added
+- **Pure-Graph `GraphStore` SPI + Built-in SQLite (`node:sqlite`)**:
+  - Single-file `graph.db` (`0o600`), `STRICT` tables, `PRAGMA user_version` migrator, incremental `entity_ws_stats`.
+  - Deterministic 1–2 hop CTE traversal: native lineage + Conch `external_session` relay at hop 1 (no `same_cwd` clique explosion), shared entities at hop 2 with small-workspace hub protection (`ratio > 0.6 AND cnt >= 5 AND total >= 10`) and per-entity fanout limits.
+  - Append-only `user_curation_log` for lossless `pin` / `suppress_edge` / `merge` / `unmerge` / `mute_entity` replay across cache rebuilds or backend migrations.
+  - Signed SHA-256 `exportSignedSnapshot` / `importSignedSnapshot` and reusable `runGraphStoreConformanceSuite` for future custom graph DB backends (Kuzu / Neo4j) via Cordis `sessionGraphStoreProvider`.
+- **DSH Live Session Indexer (`DshSessionIndexer`)**:
+  - Backfill & reconciliation via `ctx.sessionQuery.listSessions` / `readTitleSnapshots` / `workspaceRegistry.archivedSessionIds`.
+  - Native lineage extraction (`forked_from`, `subagent_of`, `side_of`, `rewound_from`), fork-point incremental extraction, subagent skip policy, and exact Conch tool-call `relayed_to` extraction.
+  - Sensitive workspace opt-out with immediate derived-data purge and deleted-session tombstone cleanup.
+- **3-Way CJK Hybrid Search**:
+  - Private small corpus (`<=2` char `LIKE/instr` + `>=3` char FTS5 `trigram`), indexed alias exact hit (`getSessionsByEntityIds`), and native `ctx.sessionQuery.searchSessions` with graceful `SEARCH_DISABLED` fallback.
+- **Conch Read-Only Snapshot Diff Adapter (`ConchSnapshotAdapter`)**:
+  - `readOnly: true` + `busy_timeout=5000` (no `immutable=1`), `user_version >= 13` & required columns gate, friendly agent names via `agent-aliases.json`, temporal `conch_route` tombstones, zero reads of `content`/`body`.
+- **Zero-Intrusion DSH Client UI**:
+  - Real `list` slots only: `sidebar.session.row.hover`, `sidebar.workspaces.session.row.action`, `conversation.input.left`, `sidebar.footer.action`, `shell.overlay`, `settings.section`, `settings.section.icon`.
+  - `⌘⇧G` (`Mod+Shift+G`) interactive radial SVG relationship graph + right inspector + edge curation + live composer draft bridge for native `@[label](dsh-session:<base64url>)` quota validation and cursor insertion.
+  - Native DSH Settings panel with health metrics, Conch sync trigger, L2 toggle, custom keywords, workspace opt-out, index rebuild, and JSON snapshot export.

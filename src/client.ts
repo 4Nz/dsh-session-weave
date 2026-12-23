@@ -1,0 +1,1550 @@
+import * as React from "react";
+import { createPortal } from "react-dom";
+import {
+  callWeaveRpc,
+  createComposerBridge,
+  createComposerRefsStore,
+  createHoverMetaCache,
+  type ComposerBridge,
+  type ComposerRefsStore,
+  type DshRpcClient,
+  type InputActionsLike,
+} from "./client/rpc.js";
+import { ensureWeaveStyles } from "./client/styles.js";
+import {
+  createOverlayController,
+  WeaveOverlayModal,
+  type OverlayController,
+} from "./client/overlay-modal.js";
+import { WeaveSettingsPanel } from "./client/settings-panel.js";
+
+export const inject = ["slots", "connection", "uiWorkspace", "sessions", "layout"];
+
+interface ObservableLike<T> {
+  getSnapshot(): T;
+  subscribe(listener: () => void): () => void;
+}
+
+interface ClientContextLike {
+  slots: {
+    inject(slotName: string, callback: () => () => void): () => void;
+    register(
+      options: {
+        name: string;
+        id?: string;
+        key?: string;
+        order?: number;
+        label?: (() => string) | string;
+        icon?: string;
+        inject?: (sessionId?: string) => Record<string, unknown>;
+      },
+      component: React.ComponentType<any>,
+    ): () => void;
+  };
+  connection?: { rpc?: DshRpcClient };
+  uiWorkspace?: { openSession?(sessionId: string): void };
+  sessions?: {
+    list?: ObservableLike<{
+      phase: string;
+      byId: Record<string, { retainedBy?: Readonly<Record<string, number | undefined>> }>;
+    }>;
+  };
+  layout?: {
+    panelInfo?: ObservableLike<{ activePanelId: string | null }>;
+  };
+  get?(name: string): unknown;
+  effect?(cb: () => void | (() => void)): void;
+}
+
+function GraphIconSvg(props: { size?: number }) {
+  const s = props.size ?? 14;
+  return React.createElement(
+    "svg",
+    {
+      viewBox: "0 0 24 24",
+      width: s,
+      height: s,
+      fill: "none",
+      "aria-hidden": true,
+    },
+    // 鲸鱼气孔喷出的扇形蛛网
+    React.createElement("path", {
+      d: "M9.8 11.2 V2.8 M9.8 11.2 L4.5 4.8 M9.8 11.2 L15.3 4.8",
+      stroke: "currentColor",
+      strokeWidth: 1.35,
+      strokeLinecap: "round",
+    }),
+    React.createElement("path", {
+      d: "M4.5 4.8 Q7.3 5.8 9.8 2.8 Q12.5 5.8 15.3 4.8",
+      stroke: "currentColor",
+      strokeWidth: 1.35,
+      strokeLinecap: "round",
+      strokeLinejoin: "round",
+    }),
+    React.createElement("path", {
+      d: "M7 7.8 Q8.5 8.4 9.8 6.8 Q11.2 8.4 12.8 7.8",
+      stroke: "currentColor",
+      strokeWidth: 1.35,
+      strokeLinecap: "round",
+    }),
+    // 鲸鱼轮廓与眼睛
+    React.createElement("path", {
+      d: "M3.2 16.8 C3.2 13.2 5.8 11.4 10.2 11.4 C13.8 11.4 15.8 13.2 17 15.8 L20.6 13.8 C21 15.4 20.4 16.7 19.3 17.3 C20.4 17.9 21 19.2 20.6 20.6 L16.8 18.7 C15.5 20 13.4 20.6 10.2 20.6 C5.6 20.6 3.2 19.2 3.2 16.8 Z",
+      stroke: "currentColor",
+      strokeWidth: 1.85,
+      strokeLinecap: "round",
+      strokeLinejoin: "round",
+    }),
+    React.createElement("circle", { cx: 7.2, cy: 15.8, r: 1.05, fill: "currentColor" }),
+  );
+}
+
+const SIDEBAR_TAGS_STORAGE_KEY = "sw:showSidebarTags";
+const HOVER_SUMMARY_STORAGE_KEY = "sw:showHoverSummary";
+
+const ROW_TAG_DOT_COLOR: Record<string, string> = {
+  service: "#7bc9ef",
+  feature: "#c4a7ed",
+  concept: "#e7bd80",
+  agent: "#6bd6b0",
+};
+
+interface SidebarPrefsSnapshot {
+  showSidebarTags: boolean;
+  showHoverSummary: boolean;
+}
+
+function readStoredBool(key: string, fallback: boolean): boolean {
+  try {
+    if (typeof window !== "undefined" && window.localStorage) {
+      const saved = window.localStorage.getItem(key);
+      if (saved === "false") return false;
+      if (saved === "true") return true;
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+  return fallback;
+}
+
+function writeStoredBool(key: string, val: boolean): void {
+  try {
+    if (typeof window !== "undefined" && window.localStorage) {
+      window.localStorage.setItem(key, String(val));
+    }
+  } catch {
+    // Ignore storage write errors
+  }
+}
+
+function createSidebarPrefsStore(rpc?: DshRpcClient) {
+  let snapshot: SidebarPrefsSnapshot = {
+    showSidebarTags: readStoredBool(SIDEBAR_TAGS_STORAGE_KEY, true),
+    showHoverSummary: readStoredBool(HOVER_SUMMARY_STORAGE_KEY, true),
+  };
+  const listeners = new Set<() => void>();
+  const emit = () => {
+    for (const l of listeners) l();
+  };
+  const applyLocal = (patch: Partial<SidebarPrefsSnapshot>) => {
+    const nextTags =
+      typeof patch.showSidebarTags === "boolean"
+        ? patch.showSidebarTags
+        : snapshot.showSidebarTags;
+    const nextHover =
+      typeof patch.showHoverSummary === "boolean"
+        ? patch.showHoverSummary
+        : snapshot.showHoverSummary;
+    if (nextTags === snapshot.showSidebarTags && nextHover === snapshot.showHoverSummary) return;
+    snapshot = { showSidebarTags: nextTags, showHoverSummary: nextHover };
+    writeStoredBool(SIDEBAR_TAGS_STORAGE_KEY, nextTags);
+    writeStoredBool(HOVER_SUMMARY_STORAGE_KEY, nextHover);
+    emit();
+  };
+  return {
+    subscribe(fn: () => void) {
+      listeners.add(fn);
+      return () => {
+        listeners.delete(fn);
+      };
+    },
+    getSnapshot: () => snapshot,
+    setShowSidebarTags(next: boolean) {
+      applyLocal({ showSidebarTags: next });
+    },
+    setShowHoverSummary(next: boolean) {
+      applyLocal({ showHoverSummary: next });
+    },
+    syncFromSettings(s?: { showSidebarTags?: boolean; showHoverSummary?: boolean }) {
+      if (!s) return;
+      applyLocal({
+        showSidebarTags: s.showSidebarTags,
+        showHoverSummary: s.showHoverSummary,
+      });
+    },
+    toggleSidebarTags() {
+      const next = !snapshot.showSidebarTags;
+      applyLocal({ showSidebarTags: next });
+      void callWeaveRpc(rpc, "settings_update", { showSidebarTags: next });
+    },
+    toggleHoverSummary() {
+      const next = !snapshot.showHoverSummary;
+      applyLocal({ showHoverSummary: next });
+      void callWeaveRpc(rpc, "settings_update", { showHoverSummary: next });
+    },
+  };
+}
+
+interface TagEditorState {
+  open: boolean;
+  sessionId: string;
+  title?: string;
+}
+
+function createTagEditorController() {
+  let state: TagEditorState = { open: false, sessionId: "" };
+  let mutationVersion = 0;
+  const listeners = new Set<() => void>();
+  const emit = () => {
+    for (const l of listeners) l();
+  };
+  return {
+    subscribe(fn: () => void) {
+      listeners.add(fn);
+      return () => {
+        listeners.delete(fn);
+      };
+    },
+    getSnapshot: () => state,
+    getMutationVersion: () => mutationVersion,
+    open(opts: { sessionId: string; title?: string }) {
+      if (!opts.sessionId) return;
+      state = { open: true, sessionId: opts.sessionId, title: opts.title };
+      emit();
+    },
+    close() {
+      if (!state.open) return;
+      state = { open: false, sessionId: "" };
+      emit();
+    },
+    notifyMutated() {
+      mutationVersion++;
+      emit();
+    },
+  };
+}
+
+function WeaveTagEditorPopover(props: {
+  rpc?: DshRpcClient;
+  tagEditor: ReturnType<typeof createTagEditorController>;
+  hoverCache: ReturnType<typeof createHoverMetaCache>;
+}) {
+  const snap = React.useSyncExternalStore(
+    props.tagEditor.subscribe,
+    props.tagEditor.getSnapshot,
+  );
+  const [title, setTitle] = React.useState("");
+  const [tags, setTags] = React.useState<
+    Array<{ entityId: string; name: string; kind: string; manual: boolean }>
+  >([]);
+  const [suggestions, setSuggestions] = React.useState<
+    Array<{ name: string; kind: string; sessionCount: number }>
+  >([]);
+  const [draft, setDraft] = React.useState("");
+  const [busy, setBusy] = React.useState(false);
+  const [errMsg, setErrMsg] = React.useState<string | null>(null);
+  const [showAllSuggestions, setShowAllSuggestions] = React.useState(false);
+  const [pos, setPos] = React.useState<{ left: number; top: number }>({ left: 280, top: 120 });
+
+  const loadTags = React.useCallback(
+    async (sid: string) => {
+      const res = await callWeaveRpc<{
+        title?: string;
+        tags?: Array<{ entityId: string; name: string; kind: string; manual: boolean }>;
+        suggestions?: Array<{ name: string; kind: string; sessionCount: number }>;
+      }>(props.rpc, "curate", { op: "get_session_tags", sessionId: sid });
+      // 防止慢请求乱序回写到已切换的新会话浮层
+      if (props.tagEditor.getSnapshot().sessionId !== sid) return;
+      if (res.ok && res.value) {
+        if (res.value.title) setTitle(res.value.title);
+        setTags(res.value.tags ?? []);
+        setSuggestions(res.value.suggestions ?? []);
+      }
+    },
+    [props.rpc, props.tagEditor],
+  );
+
+  React.useEffect(() => {
+    if (!snap.open || !snap.sessionId) return;
+    const targetSid = snap.sessionId;
+    setTitle(snap.title || targetSid);
+    setTags([]);
+    setSuggestions([]);
+    setDraft("");
+    setErrMsg(null);
+    setBusy(false);
+    setShowAllSuggestions(false);
+
+    let highlightedRow: HTMLElement | null = null;
+    // 锚定在左侧对应会话行旁边并高亮该行；若未找到（如在图谱中唤起）则居中弹出
+    if (typeof document !== "undefined" && typeof window !== "undefined") {
+      const row = document.querySelector<HTMLElement>(
+        `[data-row-key="session:${CSS.escape ? CSS.escape(targetSid) : targetSid}"]`,
+      );
+      const popW = 312;
+      const popH = 280;
+      if (row) {
+        highlightedRow = row;
+        row.classList.add("sw-row-tag-editing");
+        const rect = row.getBoundingClientRect();
+        const left = Math.min(window.innerWidth - popW - 12, Math.max(12, rect.right + 8));
+        const top = Math.min(window.innerHeight - popH - 12, Math.max(12, rect.top));
+        setPos({ left, top });
+      } else {
+        setPos({
+          left: Math.max(12, Math.round((window.innerWidth - popW) / 2)),
+          top: Math.max(24, Math.round((window.innerHeight - popH) / 2) - 40),
+        });
+      }
+    }
+
+    void loadTags(targetSid);
+    return () => {
+      highlightedRow?.classList.remove("sw-row-tag-editing");
+    };
+  }, [snap.open, snap.sessionId, snap.title, loadTags]);
+
+  React.useEffect(() => {
+    if (!snap.open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !e.isComposing) {
+        e.preventDefault();
+        props.tagEditor.close();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [snap.open, props.tagEditor]);
+
+  if (!snap.open || !snap.sessionId) return null;
+
+  const handleAdd = async (rawInput: string) => {
+    const targetSid = props.tagEditor.getSnapshot().sessionId;
+    const pieces = rawInput
+      .split(/[,，\n]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (!targetSid || pieces.length === 0 || busy) return;
+    setBusy(true);
+    setErrMsg(null);
+    try {
+      const res = await callWeaveRpc<{
+        tags?: Array<{ entityId: string; name: string; kind: string; manual: boolean }>;
+      }>(props.rpc, "curate", {
+        op: "add_session_tag",
+        sessionId: targetSid,
+        tags: pieces,
+      });
+      if (res.ok) {
+        props.hoverCache.invalidate(targetSid);
+        props.tagEditor.notifyMutated();
+        if (props.tagEditor.getSnapshot().sessionId === targetSid) {
+          setDraft("");
+          if (Array.isArray(res.value?.tags)) setTags(res.value.tags);
+          await loadTags(targetSid);
+        }
+      } else if (props.tagEditor.getSnapshot().sessionId === targetSid) {
+        setErrMsg(res.error?.message ?? "添加标签失败");
+      }
+    } finally {
+      if (props.tagEditor.getSnapshot().sessionId === targetSid) {
+        setBusy(false);
+      }
+    }
+  };
+
+  const handleRemove = async (tagName: string) => {
+    const targetSid = props.tagEditor.getSnapshot().sessionId;
+    if (!targetSid || busy) return;
+    setBusy(true);
+    setErrMsg(null);
+    try {
+      const res = await callWeaveRpc<{
+        tags?: Array<{ entityId: string; name: string; kind: string; manual: boolean }>;
+      }>(props.rpc, "curate", {
+        op: "remove_session_tag",
+        sessionId: targetSid,
+        tag: tagName,
+      });
+      if (res.ok) {
+        props.hoverCache.invalidate(targetSid);
+        props.tagEditor.notifyMutated();
+        if (props.tagEditor.getSnapshot().sessionId === targetSid) {
+          if (Array.isArray(res.value?.tags)) setTags(res.value.tags);
+          await loadTags(targetSid);
+        }
+      } else if (props.tagEditor.getSnapshot().sessionId === targetSid) {
+        setErrMsg(res.error?.message ?? "移除标签失败");
+      }
+    } finally {
+      if (props.tagEditor.getSnapshot().sessionId === targetSid) {
+        setBusy(false);
+      }
+    }
+  };
+
+  return React.createElement(
+    React.Fragment,
+    null,
+    React.createElement("div", {
+      className: "sw-tag-popover-mask",
+      onClick: () => props.tagEditor.close(),
+      onContextMenu: (e: React.MouseEvent) => {
+        e.preventDefault();
+        props.tagEditor.close();
+      },
+    }),
+    React.createElement(
+      "div",
+      {
+        className: "sw-tag-popover",
+        role: "dialog",
+        "aria-label": "管理会话标签",
+        style: { left: pos.left, top: pos.top },
+        onClick: (e: React.MouseEvent) => e.stopPropagation(),
+      },
+      React.createElement(
+        "div",
+        { className: "sw-tag-popover-head" },
+        React.createElement("span", { className: "sw-tag-popover-title" }, "管理会话标签"),
+        React.createElement(
+          "button",
+          {
+            type: "button",
+            className: "sw-tag-popover-chip-x",
+            "aria-label": "关闭",
+            onClick: () => props.tagEditor.close(),
+          },
+          "×",
+        ),
+      ),
+      React.createElement(
+        "div",
+        { className: "sw-tag-popover-sub", title },
+        title,
+      ),
+      tags.length > 0
+        ? React.createElement(
+            "div",
+            { className: "sw-tags" },
+            tags.map((t) =>
+              React.createElement(
+                "span",
+                { key: t.entityId, className: "sw-tag-popover-chip" },
+                React.createElement("span", {
+                  className: "sw-dot",
+                  style: { width: 5, height: 5, background: ROW_TAG_DOT_COLOR[t.kind] ?? ROW_TAG_DOT_COLOR.concept },
+                }),
+                React.createElement("span", null, t.name),
+                React.createElement(
+                  "button",
+                  {
+                    type: "button",
+                    className: "sw-tag-popover-chip-x",
+                    disabled: busy,
+                    title: `从此会话移除「${t.name}」`,
+                    "aria-label": `移除 ${t.name}`,
+                    onClick: () => void handleRemove(t.name),
+                  },
+                  "×",
+                ),
+              ),
+            ),
+          )
+        : React.createElement("div", { className: "sw-tag-popover-sub" }, "当前暂无实体标签"),
+      React.createElement(
+        "div",
+        { className: "sw-tag-popover-form" },
+        React.createElement("input", {
+          className: "sw-tag-popover-input",
+          autoFocus: true,
+          value: draft,
+          disabled: busy,
+          placeholder: "输入标签按回车，逗号可批量…",
+          onChange: (e: React.ChangeEvent<HTMLInputElement>) => setDraft(e.target.value),
+          onKeyDown: (e: React.KeyboardEvent<HTMLInputElement>) => {
+            if (e.key === "Enter" && !e.nativeEvent.isComposing && draft.trim()) {
+              e.preventDefault();
+              e.stopPropagation();
+              void handleAdd(draft);
+            } else if (e.key === "Escape" && !e.nativeEvent.isComposing) {
+              e.preventDefault();
+              e.stopPropagation();
+              props.tagEditor.close();
+            }
+          },
+        }),
+        React.createElement(
+          "button",
+          {
+            type: "button",
+            className: "sw-btn-sm",
+            disabled: busy || !draft.trim(),
+            onClick: () => void handleAdd(draft),
+          },
+          "添加",
+        ),
+      ),
+      errMsg
+        ? React.createElement(
+            "div",
+            { style: { fontSize: 11, color: "var(--sw-danger)" } },
+            errMsg,
+          )
+        : null,
+      suggestions.length > 0
+        ? (() => {
+            const needle = (draft.split(/[,，\n]+/).pop() ?? "").trim().toLowerCase();
+            const filtered = needle
+              ? suggestions.filter((s) => s.name.toLowerCase().includes(needle))
+              : suggestions;
+            if (filtered.length === 0) return null;
+            const visible = showAllSuggestions || needle ? filtered : filtered.slice(0, 12);
+            const hiddenCount = filtered.length - visible.length;
+            return React.createElement(
+              "div",
+              { style: { display: "flex", flexDirection: "column", gap: 5 } },
+              React.createElement(
+                "div",
+                { className: "sw-tag-popover-suggest-head" },
+                React.createElement(
+                  "span",
+                  { className: "sw-tag-popover-sub" },
+                  needle ? `匹配已有标签（${filtered.length}）` : `已有标签（点击快速复用 · ${filtered.length}）`,
+                ),
+                !needle && filtered.length > 12
+                  ? React.createElement(
+                      "button",
+                      {
+                        type: "button",
+                        className: "sw-tag-popover-toggle",
+                        onClick: () => setShowAllSuggestions((v) => !v),
+                      },
+                      showAllSuggestions ? "收起" : `更多 +${hiddenCount}`,
+                    )
+                  : null,
+              ),
+              React.createElement(
+                "div",
+                { className: "sw-tags sw-tag-popover-suggest-list" },
+                visible.map((s) =>
+                  React.createElement(
+                    "button",
+                    {
+                      key: s.name,
+                      type: "button",
+                      className: "sw-tag-popover-suggest",
+                      disabled: busy,
+                      onClick: () => void handleAdd(s.name),
+                    },
+                    React.createElement("span", null, "+"),
+                    React.createElement("span", null, s.name),
+                  ),
+                ),
+              ),
+            );
+          })()
+        : null,
+    ),
+  );
+}
+
+function WeaveRowInlineTags(props: {
+  sessionId: string;
+  rpc?: DshRpcClient;
+  hoverCache: ReturnType<typeof createHoverMetaCache>;
+  sidebarPrefs: ReturnType<typeof createSidebarPrefsStore>;
+  tagEditor: ReturnType<typeof createTagEditorController>;
+  controller: OverlayController;
+  composerBridge: ComposerBridge;
+  getActiveSessionId: () => string | undefined;
+}) {
+  const prefs = React.useSyncExternalStore(
+    props.sidebarPrefs.subscribe,
+    props.sidebarPrefs.getSnapshot,
+  );
+  const showTags = prefs.showSidebarTags;
+  const anchorRef = React.useRef<HTMLSpanElement | null>(null);
+  const [rowEl, setRowEl] = React.useState<HTMLElement | null>(null);
+
+  React.useLayoutEffect(() => {
+    const el = anchorRef.current?.closest?.('[data-row-key^="session:"]') as HTMLElement | null;
+    const matched =
+      el && el.getAttribute?.("data-row-key") === `session:${props.sessionId}` ? el : null;
+    setRowEl((prev) => (prev === matched ? prev : matched));
+  }, [props.sessionId, showTags]);
+
+  const hoverVersion = React.useSyncExternalStore(
+    props.hoverCache.subscribe,
+    props.hoverCache.getVersion,
+  );
+  React.useEffect(() => {
+    if (showTags) props.hoverCache.ensure(props.sessionId);
+  }, [showTags, props.sessionId, props.hoverCache, hoverVersion]);
+
+  const anchor = React.createElement("span", {
+    ref: anchorRef,
+    className: "sw-row-anchor",
+    "aria-hidden": true,
+  });
+
+  if (!showTags || !rowEl) return anchor;
+  const meta = props.hoverCache.get(props.sessionId);
+  if (!meta) return anchor;
+
+  const chips: Array<{
+    key: string;
+    label: string;
+    dotColor: string;
+    removable: boolean;
+    onSelect: () => void;
+  }> = [];
+
+  const openFiltered = (opts: { tag?: string; agent?: string }) => {
+    const activeSid = props.getActiveSessionId();
+    const activeComp = activeSid ? props.composerBridge.get(activeSid) : undefined;
+    props.controller.open({
+      view: "graph",
+      focusMode: "overview",
+      activeSessionId: activeSid,
+      seedSessionId: props.sessionId,
+      inputActions: activeComp?.inputActions,
+      initialTagFilter: opts.tag,
+      initialAgentFilter: opts.agent,
+    });
+  };
+
+  // 会话下方展示 1~3 个标签：优先 1 个外部协同 Agent + 最多 2 个核心实体，或最多 3 个实体
+  const firstAgent = meta.agentKeys?.[0];
+  if (firstAgent) {
+    chips.push({
+      key: `ag:${firstAgent.agent}`,
+      label: firstAgent.displayName,
+      dotColor: ROW_TAG_DOT_COLOR.agent,
+      removable: false,
+      onSelect: () => openFiltered({ agent: firstAgent.agent }),
+    });
+  } else if (meta.agents?.[0]) {
+    const ag = meta.agents[0];
+    chips.push({
+      key: `ag:${ag}`,
+      label: ag,
+      dotColor: ROW_TAG_DOT_COLOR.agent,
+      removable: false,
+      onSelect: () => openFiltered({ agent: ag.toLowerCase() }),
+    });
+  }
+
+  const tagItems =
+    meta.tagItems && meta.tagItems.length > 0
+      ? meta.tagItems
+      : meta.tags.map((name) => ({ name, kind: "concept" }));
+
+  for (const t of tagItems) {
+    if (chips.length >= 3) break;
+    chips.push({
+      key: `tag:${t.name}`,
+      label: t.name,
+      dotColor: ROW_TAG_DOT_COLOR[t.kind] ?? ROW_TAG_DOT_COLOR.concept,
+      removable: true,
+      onSelect: () => openFiltered({ tag: t.name }),
+    });
+  }
+
+  if (chips.length === 0) return anchor;
+
+  const belowRow = React.createElement(
+    "div",
+    { className: "sw-row-tags-below" },
+    chips.map((c) =>
+      React.createElement(
+        "button",
+        {
+          key: c.key,
+          type: "button",
+          className: "sw-row-tag",
+          title: `按「${c.label}」筛选全局织网`,
+          onClick: (e: React.MouseEvent) => {
+            e.stopPropagation();
+            c.onSelect();
+          },
+        },
+        React.createElement("span", {
+          className: "sw-dot",
+          style: { width: 5, height: 5, background: c.dotColor },
+        }),
+        React.createElement("span", { className: "sw-row-tag-text" }, c.label),
+      ),
+    ),
+  );
+
+  return React.createElement(
+    React.Fragment,
+    null,
+    anchor,
+    typeof createPortal === "function" ? createPortal(belowRow, rowEl) : null,
+  );
+}
+
+function findViewOptionsMenuViewport(): HTMLElement | null {
+  if (typeof document === "undefined") return null;
+  const menus = document.querySelectorAll<HTMLElement>('[role="menu"]');
+  for (const menu of menus) {
+    const cls = typeof menu.className === "string" ? menu.className : "";
+    const isViewOptions =
+      /viewOptionsMenu/i.test(cls) ||
+      ((menu.textContent?.includes("分组方式") && menu.textContent?.includes("筛选会话")) ||
+        (menu.textContent?.includes("Group by") && menu.textContent?.includes("Archived")));
+    if (isViewOptions) {
+      return menu.querySelector<HTMLElement>('[role="presentation"]') ?? menu;
+    }
+  }
+  return null;
+}
+
+function MenuTagIcon() {
+  return React.createElement(
+    "svg",
+    { viewBox: "0 0 16 16", width: 14, height: 14, fill: "none", "aria-hidden": true },
+    React.createElement("path", {
+      d: "M2.5 3.5A1 1 0 0 1 3.5 2.5h4.1a1 1 0 0 1 .7.3l5.2 5.2a1 1 0 0 1 0 1.4l-4.1 4.1a1 1 0 0 1-1.4 0L2.8 8.3a1 1 0 0 1-.3-.7V3.5Z",
+      stroke: "currentColor",
+      strokeWidth: 1.35,
+      strokeLinejoin: "round",
+    }),
+    React.createElement("circle", { cx: 5.5, cy: 5.5, r: 1, fill: "currentColor" }),
+  );
+}
+
+function MenuSummaryIcon() {
+  return React.createElement(
+    "svg",
+    { viewBox: "0 0 16 16", width: 14, height: 14, fill: "none", "aria-hidden": true },
+    React.createElement("path", {
+      d: "M3 4.5h10M3 8h7.5M3 11.5h5",
+      stroke: "currentColor",
+      strokeWidth: 1.35,
+      strokeLinecap: "round",
+    }),
+    React.createElement("path", {
+      d: "M12.2 9.5l.5 1.3 1.3.5-1.3.5-.5 1.3-.5-1.3-1.3-.5 1.3-.5.5-1.3Z",
+      fill: "currentColor",
+    }),
+  );
+}
+
+function MenuCheckIcon() {
+  return React.createElement(
+    "svg",
+    { viewBox: "0 0 16 16", width: 14, height: 14, fill: "none", "aria-hidden": true },
+    React.createElement("path", {
+      d: "M3.5 8.5 6.5 11.5 12.5 4.5",
+      stroke: "currentColor",
+      strokeWidth: 1.5,
+      strokeLinecap: "round",
+      strokeLinejoin: "round",
+    }),
+  );
+}
+
+/**
+ * 零侵入挂载到侧栏「工作区」视图选项下拉菜单底部，提供会话属性增强开关（显示会话标签 / 悬停显示 AI 摘要）
+ */
+function WeaveViewOptionsMenuInjector(props: {
+  sidebarPrefs: ReturnType<typeof createSidebarPrefsStore>;
+}) {
+  const prefs = React.useSyncExternalStore(
+    props.sidebarPrefs.subscribe,
+    props.sidebarPrefs.getSnapshot,
+  );
+  const [viewportEl, setViewportEl] = React.useState<HTMLElement | null>(null);
+
+  React.useEffect(() => {
+    if (typeof document === "undefined" || typeof MutationObserver === "undefined") return;
+    const sync = () => {
+      const next = findViewOptionsMenuViewport();
+      setViewportEl((prev) => (prev === next ? prev : next));
+    };
+    sync();
+    const obs = new MutationObserver(sync);
+    obs.observe(document.body, { childList: true, subtree: false });
+    let rafId = 0;
+    const onDocClick = () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(sync);
+    };
+    document.addEventListener("click", onDocClick, true);
+    return () => {
+      obs.disconnect();
+      document.removeEventListener("click", onDocClick, true);
+      if (rafId) cancelAnimationFrame(rafId);
+    };
+  }, []);
+
+  if (!viewportEl || typeof createPortal !== "function") return null;
+
+  return createPortal(
+    React.createElement(
+      "div",
+      { className: "sw-vopt-group", role: "presentation" },
+      React.createElement("div", { className: "sw-vopt-sep", role: "separator" }),
+      React.createElement(
+        "div",
+        { className: "sw-vopt-label" },
+        React.createElement("span", null, "显示增强"),
+        React.createElement("span", { className: "sw-vopt-badge" }, "鲸织"),
+      ),
+      React.createElement(
+        "button",
+        {
+          type: "button",
+          role: "menuitemcheckbox",
+          "aria-checked": prefs.showSidebarTags,
+          className: "sw-vopt-item",
+          onClick: (e: React.MouseEvent) => {
+            e.stopPropagation();
+            props.sidebarPrefs.toggleSidebarTags();
+          },
+        },
+        React.createElement("span", { className: "sw-vopt-icon" }, React.createElement(MenuTagIcon)),
+        React.createElement("span", { className: "sw-vopt-text" }, "显示会话标签"),
+        React.createElement(
+          "span",
+          { className: "sw-vopt-check" },
+          prefs.showSidebarTags ? React.createElement(MenuCheckIcon) : null,
+        ),
+      ),
+      React.createElement(
+        "button",
+        {
+          type: "button",
+          role: "menuitemcheckbox",
+          "aria-checked": prefs.showHoverSummary,
+          className: "sw-vopt-item",
+          onClick: (e: React.MouseEvent) => {
+            e.stopPropagation();
+            props.sidebarPrefs.toggleHoverSummary();
+          },
+        },
+        React.createElement("span", { className: "sw-vopt-icon" }, React.createElement(MenuSummaryIcon)),
+        React.createElement("span", { className: "sw-vopt-text" }, "悬停显示 AI 摘要"),
+        React.createElement(
+          "span",
+          { className: "sw-vopt-check" },
+          prefs.showHoverSummary ? React.createElement(MenuCheckIcon) : null,
+        ),
+      ),
+    ),
+    viewportEl,
+  );
+}
+
+/**
+ * 会话右键菜单独立扩展分区（挂载在 DSH 原生 `sidebar.workspaces.session.menu.item` 槽位）：
+ * 样式与工作区视图选项里的「显示增强 [Weave]」保持一致，独立分隔，提供「管理标签」与「AI 概括此会话摘要」。
+ */
+function WeaveSessionContextMenuSection(props: {
+  sessionId?: string;
+  displayTitle?: string;
+  useMenuOpenState?: () => [boolean, (open: boolean) => void];
+  rpc?: DshRpcClient;
+  tagEditor: ReturnType<typeof createTagEditorController>;
+  hoverCache: ReturnType<typeof createHoverMetaCache>;
+  closeContextMenu?: () => void;
+  notifyContextMenu?: (text: string, success?: boolean) => void;
+}) {
+  const menuState = props.useMenuOpenState?.();
+  const dismissMenu = () => {
+    menuState?.[1]?.(false);
+    props.closeContextMenu?.();
+  };
+
+  const sid = props.sessionId?.trim() ?? "";
+  if (!sid) return null;
+
+  const handleManageTags = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    dismissMenu();
+    props.tagEditor.open({ sessionId: sid, title: props.displayTitle });
+  };
+
+  const handleSummarize = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    dismissMenu();
+    props.notifyContextMenu?.("正在 AI 概括此会话摘要…", false);
+    void callWeaveRpc<{ summary?: string }>(props.rpc, "curate", {
+      op: "summarize_session",
+      sessionId: sid,
+      force: true,
+    }).then((res) => {
+      if (res.ok) {
+        props.hoverCache.invalidate(sid);
+        props.tagEditor.notifyMutated();
+        props.notifyContextMenu?.("已更新该会话的 AI 摘要", true);
+      } else {
+        props.notifyContextMenu?.(res.error?.message ?? "AI 摘要生成失败", false);
+      }
+    });
+  };
+
+  return React.createElement(
+    "div",
+    { className: "sw-ctx-weave-section", role: "presentation" },
+    React.createElement("div", { className: "sw-vopt-sep", role: "separator" }),
+    React.createElement(
+      "div",
+      { className: "sw-vopt-label" },
+      React.createElement("span", null, "会话增强"),
+      React.createElement("span", { className: "sw-vopt-badge" }, "Weave"),
+    ),
+    React.createElement(
+      "button",
+      {
+        type: "button",
+        role: "menuitem",
+        className: "sw-vopt-item",
+        onClick: handleManageTags,
+      },
+      React.createElement("span", { className: "sw-vopt-icon" }, React.createElement(MenuTagIcon)),
+      React.createElement("span", { className: "sw-vopt-text" }, "管理标签"),
+    ),
+    React.createElement(
+      "button",
+      {
+        type: "button",
+        role: "menuitem",
+        className: "sw-vopt-item",
+        onClick: handleSummarize,
+      },
+      React.createElement("span", { className: "sw-vopt-icon" }, React.createElement(MenuSummaryIcon)),
+      React.createElement("span", { className: "sw-vopt-text" }, "AI 概括此会话摘要"),
+    ),
+  );
+}
+
+function WeaveHoverSection(props: {
+  sessionId: string;
+  hoverCache: ReturnType<typeof createHoverMetaCache>;
+  sidebarPrefs: ReturnType<typeof createSidebarPrefsStore>;
+}) {
+  const prefs = React.useSyncExternalStore(
+    props.sidebarPrefs.subscribe,
+    props.sidebarPrefs.getSnapshot,
+  );
+  const hoverVersion = React.useSyncExternalStore(
+    props.hoverCache.subscribe,
+    props.hoverCache.getVersion,
+  );
+  React.useEffect(() => {
+    if (prefs.showHoverSummary) props.hoverCache.ensure(props.sessionId);
+  }, [prefs.showHoverSummary, props.sessionId, props.hoverCache, hoverVersion]);
+  React.useEffect(() => {
+    if (prefs.showHoverSummary) props.hoverCache.refreshIfStale(props.sessionId);
+  }, [prefs.showHoverSummary, props.sessionId, props.hoverCache]);
+
+  if (!prefs.showHoverSummary) return null;
+  const meta = props.hoverCache.get(props.sessionId);
+  if (!meta || (!meta.summary && meta.tags.length === 0 && !(meta.agents?.length))) return null;
+
+  return React.createElement(
+    "div",
+    { className: "sw-hover-box" },
+    meta.summary
+      ? React.createElement(
+          "div",
+          { className: "sw-hover-summary" },
+          meta.summarySource === "llm"
+            ? React.createElement(
+                "span",
+                { className: "sw-ai-badge", style: { marginRight: 6, verticalAlign: "1px" } },
+                "AI",
+              )
+            : null,
+          meta.summary,
+        )
+      : null,
+    meta.tags.length > 0 || (meta.agents && meta.agents.length > 0)
+      ? React.createElement(
+          "div",
+          { className: "sw-tags" },
+          (meta.agents ?? []).slice(0, 2).map((a) =>
+            React.createElement(
+              "span",
+              { key: `agent:${a}`, className: "sw-tag" },
+              React.createElement("span", { className: "sw-dot", style: { background: "var(--sw-agent)" } }),
+              a,
+            ),
+          ),
+          (meta.tagItems && meta.tagItems.length > 0
+            ? meta.tagItems.slice(0, 3)
+            : meta.tags.slice(0, 3).map((name) => ({ name, kind: "concept" }))
+          ).map((t) =>
+            React.createElement(
+              "span",
+              { key: t.name, className: "sw-tag" },
+              React.createElement("span", {
+                className: "sw-dot",
+                style: { background: ROW_TAG_DOT_COLOR[t.kind] ?? ROW_TAG_DOT_COLOR.concept },
+              }),
+              t.name,
+            ),
+          ),
+        )
+      : null,
+  );
+}
+
+function WeaveRowActionButton(props: {
+  sessionId: string;
+  workspaceId?: string;
+  controller: OverlayController;
+  composerBridge: ComposerBridge;
+  getActiveSessionId: () => string | undefined;
+}) {
+  return React.createElement(
+    "button",
+    {
+      type: "button",
+      className: "sw-row-action-btn",
+      title: "在鲸织中查看关联 (⌘⇧G)",
+      "aria-label": "在鲸织中查看关联",
+      onClick: (e: React.MouseEvent) => {
+        e.stopPropagation();
+        const activeSid = props.getActiveSessionId();
+        const activeComp = activeSid ? props.composerBridge.get(activeSid) : undefined;
+        props.controller.open({
+          view: "graph",
+          focusMode: "ego",
+          activeSessionId: activeSid,
+          seedSessionId: props.sessionId,
+          workspaceId: props.workspaceId,
+          inputActions: activeComp?.inputActions,
+        });
+      },
+    },
+    React.createElement(GraphIconSvg, { size: 14 }),
+  );
+}
+
+function RefCloseIcon() {
+  return React.createElement(
+    "svg",
+    { viewBox: "0 0 12 12", width: 10, height: 10, fill: "none", "aria-hidden": true },
+    React.createElement("path", {
+      d: "M2.5 2.5 9.5 9.5M9.5 2.5 2.5 9.5",
+      stroke: "currentColor",
+      strokeWidth: 1.5,
+      strokeLinecap: "round",
+    }),
+  );
+}
+
+function WeaveInputLeftButton(props: {
+  sessionId?: string;
+  session?: { sessionId?: string };
+  workspaceId?: string;
+  inputActions?: InputActionsLike;
+  useInput?: <T>(selector: (state: { draft?: string; text?: string; phase?: string }) => T) => T;
+  controller: OverlayController;
+  composerBridge: ComposerBridge;
+  composerRefs: ComposerRefsStore;
+}) {
+  const sid = props.sessionId ?? props.session?.sessionId ?? "";
+  const btnRef = React.useRef<HTMLButtonElement | null>(null);
+  const [cardEl, setCardEl] = React.useState<HTMLElement | null>(null);
+
+  const liveDraft =
+    typeof props.useInput === "function"
+      ? props.useInput((s) => (typeof s?.draft === "string" ? s.draft : typeof s?.text === "string" ? s.text : ""))
+      : "";
+  const livePhase =
+    typeof props.useInput === "function"
+      ? props.useInput((s) => (typeof s?.phase === "string" ? s.phase : "plain"))
+      : "plain";
+
+  const draftRef = React.useRef(liveDraft);
+  draftRef.current = liveDraft;
+  const prevPhaseRef = React.useRef(livePhase);
+
+  React.useSyncExternalStore(props.composerRefs.subscribe, props.composerRefs.getVersion);
+  const stagedRefs = props.composerRefs.get(sid);
+
+  React.useLayoutEffect(() => {
+    const card = btnRef.current?.closest?.("[data-composer-card]") as HTMLElement | null;
+    setCardEl((prev) => (prev === card ? prev : card));
+  }, [sid, stagedRefs.length]);
+
+  React.useEffect(() => {
+    if (!sid) return;
+    props.composerRefs.hydrate(sid);
+    return props.composerBridge.register(sid, {
+      sessionId: sid,
+      workspaceId: props.workspaceId,
+      inputActions: props.inputActions,
+      getDraft: () => draftRef.current,
+    });
+  }, [sid, props.workspaceId, props.inputActions, props.composerBridge, props.composerRefs]);
+
+  // 监测输入提交：进入 sending 阶段时立即清空左上角视觉卡片（后端 agent/pre-step 已接管并原生注入上下文）
+  React.useEffect(() => {
+    const prev = prevPhaseRef.current;
+    prevPhaseRef.current = livePhase;
+    if (sid && prev !== "sending" && livePhase === "sending" && stagedRefs.length > 0) {
+      props.composerRefs.clearLocal(sid);
+    }
+  }, [sid, livePhase, stagedRefs.length, props.composerRefs]);
+
+  const refRail =
+    stagedRefs.length > 0 && cardEl && typeof createPortal === "function"
+      ? createPortal(
+          React.createElement(
+            "div",
+            { className: "sw-composer-refs", "aria-label": "已引用历史会话" },
+            stagedRefs.map((ref) =>
+              React.createElement(
+                "div",
+                {
+                  key: ref.sessionId,
+                  className: "sw-ref-card",
+                  title: `${ref.label}${ref.workspaceName ? ` · ${ref.workspaceName}` : ""}（点击在鲸织中查看）`,
+                  onClick: (e: React.MouseEvent) => {
+                    e.stopPropagation();
+                    props.controller.open({
+                      view: "graph",
+                      focusMode: "ego",
+                      activeSessionId: sid || undefined,
+                      seedSessionId: ref.sessionId,
+                      workspaceId: props.workspaceId,
+                      inputActions: props.inputActions,
+                    });
+                  },
+                },
+                React.createElement(
+                  "div",
+                  { className: "sw-ref-card-inner" },
+                  React.createElement(
+                    "div",
+                    { className: "sw-ref-card-head" },
+                    React.createElement(GraphIconSvg, { size: 10 }),
+                    React.createElement(
+                      "span",
+                      { className: "sw-ref-card-head-text" },
+                      ref.workspaceName || "会话引用",
+                    ),
+                    React.createElement(
+                      "button",
+                      {
+                        type: "button",
+                        className: `sw-ref-card-mode ${ref.mode === "full" ? "sw-ref-card-mode-full" : ""}`,
+                        title:
+                          ref.mode === "full"
+                            ? "当前：全文模式（直接注入原生对话快照 + 关系导读），点击切回「摘要」"
+                            : "当前：轻量模式（注入关系与 AI 摘要，模型可按需调用工具读原文），点击切换为「全文」",
+                        onClick: (e: React.MouseEvent) => {
+                          e.stopPropagation();
+                          props.composerRefs.toggleMode(sid, ref.sessionId);
+                        },
+                      },
+                      ref.mode === "full" ? "全文" : "摘要",
+                    ),
+                  ),
+                  React.createElement("div", { className: "sw-ref-card-body" }, ref.label),
+                ),
+                React.createElement(
+                  "button",
+                  {
+                    type: "button",
+                    className: "sw-ref-card-x",
+                    title: `移除引用「${ref.label}」`,
+                    "aria-label": `移除引用 ${ref.label}`,
+                    onClick: (e: React.MouseEvent) => {
+                      e.stopPropagation();
+                      props.composerRefs.remove(sid, ref.sessionId);
+                    },
+                  },
+                  React.createElement(RefCloseIcon),
+                ),
+              ),
+            ),
+          ),
+          cardEl,
+        )
+      : null;
+
+  return React.createElement(
+    React.Fragment,
+    null,
+    React.createElement(
+      "button",
+      {
+        ref: btnRef,
+        type: "button",
+        className: "sw-icon-btn",
+        title: "打开鲸织（Session Weave）关联并引用历史会话 (⌘⇧G)",
+        "aria-label": "打开会话图谱（Session Weave）",
+        onClick: () =>
+          props.controller.open({
+            view: "graph",
+            focusMode: sid ? "ego" : "overview",
+            activeSessionId: sid || undefined,
+            seedSessionId: sid || undefined,
+            workspaceId: props.workspaceId,
+            inputActions: props.inputActions,
+          }),
+      },
+      React.createElement(GraphIconSvg, { size: 16 }),
+    ),
+    refRail,
+  );
+}
+
+function WeavePanelNavIcon(props: { size?: number }) {
+  return React.createElement(GraphIconSvg, { size: props.size ?? 16 });
+}
+
+function resolveActiveSessionId(ctx: ClientContextLike, composerBridge: ComposerBridge): string | undefined {
+  try {
+    const list = ctx.sessions?.list?.getSnapshot();
+    const activePanel = ctx.layout?.panelInfo?.getSnapshot()?.activePanelId ?? null;
+    if (list?.phase === "ready" && activePanel === null) {
+      const hit = Object.entries(list.byId).find(([, row]) => (row.retainedBy?.mainView ?? 0) > 0);
+      if (hit?.[0]) return hit[0];
+    }
+  } catch {
+    // Fallback to composer bridge
+  }
+  return composerBridge.getLatest()?.sessionId;
+}
+
+function safeSlotInject(
+  ctx: ClientContextLike,
+  slotName: string,
+  registerFn: () => () => void,
+): void {
+  try {
+    ctx.slots.inject(slotName, () => {
+      try {
+        return registerFn();
+      } catch {
+        return () => {};
+      }
+    });
+  } catch {
+    // 单个槽位不可用绝不影响其余槽位
+  }
+}
+
+export function apply(ctx: ClientContextLike): void {
+  ensureWeaveStyles();
+  const rpc = ctx.connection?.rpc;
+  const hoverCache = createHoverMetaCache(rpc);
+  const sidebarPrefs = createSidebarPrefsStore(rpc);
+  const controller = createOverlayController();
+  const pageController = createOverlayController();
+  const tagEditor = createTagEditorController();
+  const composerBridge = createComposerBridge();
+  const composerRefs = createComposerRefsStore(rpc);
+
+  // 启动时从后端设置同步侧栏增强开关（会话标签 / 悬停 AI 摘要）
+  void callWeaveRpc<{ settings?: { showSidebarTags?: boolean; showHoverSummary?: boolean } }>(
+    rpc,
+    "settings_get",
+    {},
+  ).then((res) => {
+    if (res.ok && res.value?.settings) {
+      sidebarPrefs.syncFromSettings(res.value.settings);
+    }
+  });
+
+  // 1a. 左侧会话列表行内紧凑标签（DSH 原生 root list 槽 sidebar.session.row.trailing）
+  safeSlotInject(ctx, "sidebar.session.row.trailing", () =>
+    ctx.slots.register(
+      {
+        name: "sidebar.session.row.trailing",
+        id: "session-weave.row-tags",
+        order: 20,
+        inject: () => ({
+          rpc,
+          hoverCache,
+          sidebarPrefs,
+          tagEditor,
+          controller,
+          composerBridge,
+          getActiveSessionId: () => resolveActiveSessionId(ctx, composerBridge),
+        }),
+      },
+      WeaveRowInlineTags,
+    ),
+  );
+
+  // 1b. 悬停卡（AI 概括正文 + ≤3 标签，受「悬停显示 AI 摘要」开关控制）
+  safeSlotInject(ctx, "sidebar.session.row.hover", () =>
+    ctx.slots.register(
+      {
+        name: "sidebar.session.row.hover",
+        id: "session-weave.hover",
+        order: 25,
+        inject: () => ({ hoverCache, sidebarPrefs }),
+      },
+      WeaveHoverSection,
+    ),
+  );
+
+  // 2. 行尾 hover 按钮：以当前点击会话为浏览中心，同时保留宿主当前活跃会话作为引用插入目标
+  safeSlotInject(ctx, "sidebar.workspaces.session.row.action", () =>
+    ctx.slots.register(
+      {
+        name: "sidebar.workspaces.session.row.action",
+        id: "session-weave.row-action",
+        order: 30,
+        inject: () => ({
+          controller,
+          composerBridge,
+          getActiveSessionId: () => resolveActiveSessionId(ctx, composerBridge),
+        }),
+      },
+      WeaveRowActionButton,
+    ),
+  );
+
+  // 3. 输入区左侧按钮（接入 useInput + inputActions 原生 @session 插入）
+  safeSlotInject(ctx, "conversation.input.left", () =>
+    ctx.slots.register(
+      {
+        name: "conversation.input.left",
+        id: "session-weave.input-left",
+        order: 40,
+        inject: (sessionId) => ({
+          sessionId,
+          controller,
+          composerBridge,
+          composerRefs,
+        }),
+      },
+      WeaveInputLeftButton,
+    ),
+  );
+
+  // 4. 侧栏顶部主导航入口（位于「更多」上方，与记忆系统 / Swarm / 任务跟踪并列）+ 主内容全屏面板
+  const PANEL_ID = "session-weave";
+  safeSlotInject(ctx, "main", () =>
+    ctx.slots.register(
+      {
+        name: "main",
+        key: PANEL_ID,
+        inject: () => ({
+          controller: pageController,
+          rpc,
+          composerBridge,
+          composerRefs,
+          tagEditor,
+          embedded: true,
+          getActiveSessionId: () => resolveActiveSessionId(ctx, composerBridge),
+          openSession: (id: string) => ctx.uiWorkspace?.openSession?.(id),
+          onHoverInvalidate: (sid?: string) =>
+            sid ? hoverCache.invalidate(sid) : hoverCache.invalidateAll(),
+          onOpenTagEditor: (sessionId: string, title?: string) =>
+            tagEditor.open({ sessionId, title }),
+        }),
+      },
+      (pageProps: React.ComponentProps<typeof WeaveOverlayModal> & {
+        tagEditor: ReturnType<typeof createTagEditorController>;
+      }) => {
+        const tagVersion = React.useSyncExternalStore(
+          pageProps.tagEditor.subscribe,
+          pageProps.tagEditor.getMutationVersion,
+        );
+        return React.createElement(WeaveOverlayModal, {
+          ...pageProps,
+          tagMutationNonce: tagVersion,
+        });
+      },
+    ),
+  );
+  safeSlotInject(ctx, "sidebar.panellist", () =>
+    ctx.slots.register(
+      {
+        name: "sidebar.panellist",
+        id: PANEL_ID,
+        order: 65,
+        label: () => "鲸织",
+      },
+      WeavePanelNavIcon,
+    ),
+  );
+
+  // 4b. 原生会话右键菜单独立「Weave」分区（位于原生主菜单项与底部归档之间）
+  const contextMenusSvc = (() => {
+    try {
+      return ctx.get?.("contextMenus") as
+        | {
+            close?(): void;
+            notify?(text: string, success?: boolean): void;
+          }
+        | undefined;
+    } catch {
+      return undefined;
+    }
+  })();
+  safeSlotInject(ctx, "sidebar.workspaces.session.menu.item", () =>
+    ctx.slots.register(
+      {
+        name: "sidebar.workspaces.session.menu.item",
+        id: "session-weave.session-menu",
+        order: 200,
+        inject: () => ({
+          rpc,
+          tagEditor,
+          hoverCache,
+          closeContextMenu: () => contextMenusSvc?.close?.(),
+          notifyContextMenu: (text: string, success?: boolean) =>
+            contextMenusSvc?.notify?.(text, success),
+        }),
+      },
+      WeaveSessionContextMenuSection,
+    ),
+  );
+
+  // 5. 全框独立浮窗（shell.overlay）+ 工作区视图菜单「显示增强」+ 会话标签管理浮层
+  safeSlotInject(ctx, "shell.overlay", () =>
+    ctx.slots.register(
+      {
+        name: "shell.overlay",
+        id: "session-weave.overlay",
+        order: 50,
+        inject: () => ({
+          controller,
+          rpc,
+          composerBridge,
+          composerRefs,
+          sidebarPrefs,
+          tagEditor,
+          hoverCache,
+          getActiveSessionId: () => resolveActiveSessionId(ctx, composerBridge),
+          openSession: (id: string) => ctx.uiWorkspace?.openSession?.(id),
+          onHoverInvalidate: (sid?: string) =>
+            sid ? hoverCache.invalidate(sid) : hoverCache.invalidateAll(),
+          onOpenTagEditor: (sessionId: string, title?: string) =>
+            tagEditor.open({ sessionId, title }),
+        }),
+      },
+      (overlayProps: React.ComponentProps<typeof WeaveOverlayModal> & {
+        sidebarPrefs: ReturnType<typeof createSidebarPrefsStore>;
+        tagEditor: ReturnType<typeof createTagEditorController>;
+        hoverCache: ReturnType<typeof createHoverMetaCache>;
+      }) => {
+        const tagVersion = React.useSyncExternalStore(
+          overlayProps.tagEditor.subscribe,
+          overlayProps.tagEditor.getMutationVersion,
+        );
+        return React.createElement(
+          React.Fragment,
+          null,
+          React.createElement(WeaveOverlayModal, {
+            ...overlayProps,
+            tagMutationNonce: tagVersion,
+          }),
+          React.createElement(WeaveViewOptionsMenuInjector, {
+            sidebarPrefs: overlayProps.sidebarPrefs,
+          }),
+          React.createElement(WeaveTagEditorPopover, {
+            rpc: overlayProps.rpc,
+            tagEditor: overlayProps.tagEditor,
+            hoverCache: overlayProps.hoverCache,
+          }),
+        );
+      },
+    ),
+  );
+
+  // 6. 原生设置页（settings.section + settings.section.icon）
+  safeSlotInject(ctx, "settings.section.icon", () =>
+    ctx.slots.register(
+      {
+        name: "settings.section.icon",
+        id: "session-weave",
+      },
+      () => React.createElement(GraphIconSvg, { size: 15 }),
+    ),
+  );
+  safeSlotInject(ctx, "settings.section", () =>
+    ctx.slots.register(
+      {
+        name: "settings.section",
+        id: "session-weave",
+        order: 45,
+        label: () => "鲸织",
+        inject: () => ({
+          rpc,
+          onCacheInvalidate: () => hoverCache.invalidateAll(),
+          onSidebarTagsChange: (show: boolean) => sidebarPrefs.setShowSidebarTags(show),
+          onHoverSummaryChange: (show: boolean) => sidebarPrefs.setShowHoverSummary(show),
+        }),
+      },
+      WeaveSettingsPanel,
+    ),
+  );
+
+  // 7. 快捷键 Mod+Shift+G（避让 DSH 原生 Mod+K；优先用宿主 shortcuts 服务，无则 window keydown 兜底）
+  const toggleOverlay = () => {
+    if (controller.getSnapshot().open) {
+      controller.close();
+    } else {
+      const sid = resolveActiveSessionId(ctx, composerBridge);
+      const active = composerBridge.get(sid);
+      controller.open({
+        view: "graph",
+        focusMode: sid ? "ego" : "overview",
+        activeSessionId: sid,
+        seedSessionId: sid,
+        workspaceId: active?.workspaceId,
+        inputActions: active?.inputActions,
+      });
+    }
+  };
+
+  let shortcutDisposer: (() => void) | undefined;
+  try {
+    const shortcuts = ctx.get?.("shortcuts") as
+      | { register?(opts: Record<string, unknown>): () => void }
+      | undefined;
+    if (shortcuts && typeof shortcuts.register === "function") {
+      shortcutDisposer = shortcuts.register({
+        id: "session-weave.toggle-overlay",
+        key: "KeyG",
+        modifiers: ["primary", "shift"],
+        handler: toggleOverlay,
+      });
+    }
+  } catch {
+    shortcutDisposer = undefined;
+  }
+
+  if (!shortcutDisposer && typeof window !== "undefined") {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "g") {
+        e.preventDefault();
+        toggleOverlay();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    shortcutDisposer = () => window.removeEventListener("keydown", onKeyDown);
+  }
+
+  if (shortcutDisposer) {
+    const dispose = shortcutDisposer;
+    ctx.effect?.(() => dispose);
+  }
+}
+
+export { WeaveOverlayModal, WeaveSettingsPanel };

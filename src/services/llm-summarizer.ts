@@ -1,0 +1,751 @@
+import {
+  redactSensitiveTokens,
+  type DshSessionEventLike,
+  type DshSessionQueryLike,
+} from "../indexer/session-sync.js";
+import type { SqliteGraphStore } from "../store/sqlite-store.js";
+
+export interface DshLlmModelSelection {
+  provider?: string;
+  model?: string;
+}
+
+export interface DshDefaultModelServiceLike {
+  currentSelection?(): DshLlmModelSelection | undefined;
+}
+
+export interface DshLlmStreamChunk {
+  type: string;
+  text?: string;
+  block?: { type?: string; text?: string };
+}
+
+export interface DshPreparedLlmCall {
+  config: {
+    provider: string;
+    model: string;
+    [key: string]: unknown;
+  };
+  stream(options: {
+    provider: string;
+    model: string;
+    system?: string;
+    messages: Array<{
+      role: "user";
+      content: Array<{ type: "text"; text: string }>;
+    }>;
+    signal?: AbortSignal;
+    [key: string]: unknown;
+  }): AsyncIterable<DshLlmStreamChunk>;
+}
+
+export interface DshLlmServiceLike {
+  listProviders?(): ReadonlyArray<{ id: string; name?: string }>;
+  listModels?(provider: string): Promise<ReadonlyArray<{ id: string; name?: string }>>;
+  prepareCall?(
+    config: { provider: string; model: string },
+    signal?: AbortSignal,
+  ): Promise<DshPreparedLlmCall>;
+}
+
+export interface LlmSummaryOutcome {
+  ok: boolean;
+  sessionId: string;
+  summary: string;
+  decision: string;
+  model: string;
+  cached: boolean;
+  turnsUsed?: number;
+  reason?: string;
+}
+
+export interface BatchLlmSummaryOutcome {
+  ok: boolean;
+  total: number;
+  summarized: number;
+  skipped: number;
+  failed: number;
+  model: string;
+  reason?: string;
+}
+
+interface DialogueExchange {
+  user: string;
+  assistant: string;
+}
+
+function stripNoise(raw: string): string {
+  return redactSensitiveTokens(
+    raw
+      .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, " ")
+      .replace(/```[\s\S]*?```/g, " [代码块] ")
+      .replace(/\s+/g, " ")
+      .trim(),
+  );
+}
+
+function extractMessageText(ev: DshSessionEventLike): { role: "user" | "assistant"; text: string } | null {
+  if (ev.type !== "user/message" && ev.type !== "assistant/message" && ev.type !== "message") {
+    return null;
+  }
+  const data = ev.data;
+  if (!data) return null;
+
+  // DSH 真实事件结构：user/message 直接挂在 data，assistant/message 嵌套在 data.message！
+  const msg = (
+    ev.type === "assistant/message" && data.message && typeof data.message === "object"
+      ? data.message
+      : data.message && typeof data.message === "object" && !data.content && !data.text
+        ? data.message
+        : data
+  ) as Record<string, unknown>;
+
+  const source = msg.source as Record<string, unknown> | undefined;
+  if (ev.type === "user/message" && source && typeof source.kind === "string" && source.kind !== "user") {
+    return null;
+  }
+
+  const role: "user" | "assistant" =
+    ev.type === "assistant/message" || msg.role === "assistant" ? "assistant" : "user";
+
+  const parts: string[] = [];
+  if (typeof msg.text === "string" && msg.text.trim()) {
+    parts.push(msg.text);
+  }
+  if (Array.isArray(msg.content)) {
+    for (const blk of msg.content) {
+      if (blk && typeof blk === "object") {
+        const b = blk as Record<string, unknown>;
+        if (b.type === "text" && typeof b.text === "string" && b.text.trim()) {
+          parts.push(b.text);
+        }
+      }
+    }
+  }
+
+  let clean = stripNoise(parts.join(" "));
+  if (!clean) return null;
+  if (clean.startsWith("The user changed the approval policy") || clean.startsWith("## Referenced sessions")) {
+    return null;
+  }
+
+  // Conch 通知 JSON 信封只取核心摘要文本
+  if (clean.startsWith("{") && (clean.includes('"instructions"') || clean.includes('"notification"'))) {
+    try {
+      const obj = JSON.parse(clean) as Record<string, unknown>;
+      const extracted: string[] = [];
+      for (const k of ["topic", "summary", "title", "external_session_title", "message"]) {
+        if (typeof obj[k] === "string" && obj[k].trim()) extracted.push(obj[k].trim());
+      }
+      if (obj.notification && typeof obj.notification === "object") {
+        const n = obj.notification as Record<string, unknown>;
+        for (const k of ["topic", "summary", "title"]) {
+          if (typeof n[k] === "string" && n[k].trim()) extracted.push(n[k].trim());
+        }
+      }
+      clean = stripNoise(extracted.join(" · "));
+    } catch {
+      return null;
+    }
+  }
+
+  if (!clean) return null;
+  return { role, text: clean.slice(0, role === "assistant" ? 560 : 380) };
+}
+
+/**
+ * 将事件流归并为完整「用户 + 助手」问答轮次，仅抽取最近 N 轮（可选保留第 1 轮主题锚点）
+ */
+export function buildRecentTurnsTranscript(
+  title: string,
+  events: DshSessionEventLike[],
+  recentTurns = 5,
+): { transcript: string; turnsUsed: number } {
+  const exchanges: DialogueExchange[] = [];
+  for (const ev of events) {
+    const item = extractMessageText(ev);
+    if (!item) continue;
+    if (item.role === "user") {
+      exchanges.push({ user: item.text, assistant: "" });
+    } else {
+      const last = exchanges[exchanges.length - 1];
+      if (last) {
+        // 同一轮中多段 assistant/message（工具调用前后）取最后一段有效结论并保留前段概要
+        last.assistant = last.assistant
+          ? `${last.assistant.slice(0, 180)} … ${item.text}`.slice(0, 560)
+          : item.text;
+      } else {
+        exchanges.push({ user: "", assistant: item.text });
+      }
+    }
+  }
+
+  const safeN = Math.max(1, Math.min(recentTurns, 12));
+  const recent = exchanges.slice(-safeN);
+  const hasEarlier = exchanges.length > safeN;
+
+  const lines: string[] = [`会话标题：${title}`];
+  if (hasEarlier && exchanges[0]?.user) {
+    lines.push(`初始背景（第 1 轮）：用户：${exchanges[0].user.slice(0, 140)}`);
+    lines.push(`……（中间略去 ${exchanges.length - safeN - 1} 轮，以下为最近 ${recent.length} 轮对话）……`);
+  }
+
+  let budget = 3200;
+  recent.forEach((ex, i) => {
+    const turnNo = exchanges.length - recent.length + i + 1;
+    const blockParts: string[] = [`[第 ${turnNo} 轮]`];
+    if (ex.user) blockParts.push(`用户：${ex.user}`);
+    if (ex.assistant) blockParts.push(`助手：${ex.assistant}`);
+    const block = blockParts.join("\n");
+    if (budget <= 0) return;
+    lines.push(block.length > budget ? `${block.slice(0, budget)}…` : block);
+    budget -= block.length;
+  });
+
+  return {
+    transcript: lines.join("\n\n"),
+    turnsUsed: recent.length,
+  };
+}
+
+function parseSummaryJson(raw: string): { summary: string; decision: string } | null {
+  const cleaned = raw
+    .trim()
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+  if (!cleaned) return null;
+
+  const jsonStart = cleaned.indexOf("{");
+  const jsonEnd = cleaned.lastIndexOf("}");
+  if (jsonStart >= 0 && jsonEnd > jsonStart) {
+    try {
+      const obj = JSON.parse(cleaned.slice(jsonStart, jsonEnd + 1)) as Record<string, unknown>;
+      const summary = typeof obj.summary === "string" ? obj.summary.trim().replace(/\s+/g, " ") : "";
+      const decision = typeof obj.decision === "string" ? obj.decision.trim().replace(/\s+/g, " ") : "";
+      if (summary) {
+        return {
+          summary: redactSensitiveTokens(summary).slice(0, 130),
+          decision: redactSensitiveTokens(decision).slice(0, 90),
+        };
+      }
+    } catch {
+      // Fallback to plain text below
+    }
+  }
+
+  const plain = redactSensitiveTokens(cleaned.replace(/^["'「]|["'」]$/g, "").replace(/\s+/g, " ").trim());
+  if (!plain) return null;
+  return { summary: plain.slice(0, 130), decision: "" };
+}
+
+/**
+ * 复用 DSH 宿主官方 `ctx.get("llm")` 与 `ctx.get("agentDefaultModel")` 对最近 N 轮完整对话做概括：
+ * - 完整解析 user/message 与 assistant/message（含 data.message 嵌套结构）
+ * - 透传 ...prepared.config，同时兼容普通对话模型与推理模型
+ * - 结果持久化到 llm_summary_cache（跨重建保留），并支持启动后静默预热最近会话
+ */
+export class LlmSessionSummarizer {
+  private readonly store: SqliteGraphStore;
+  private readonly sessionQuery?: DshSessionQueryLike;
+  private readonly getLlm: () => DshLlmServiceLike | undefined;
+  private readonly getDefaultModel: () => DshDefaultModelServiceLike | undefined;
+  private readonly getRecentTurns: () => number;
+  private readonly inflight = new Map<string, Promise<LlmSummaryOutcome>>();
+  private readonly idleTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly queue: string[] = [];
+  private lastGlobalActivityAt = 0;
+  private sweeping = false;
+  private draining = false;
+  private disposed = false;
+
+  constructor(opts: {
+    store: SqliteGraphStore;
+    sessionQuery?: DshSessionQueryLike;
+    getLlm: () => DshLlmServiceLike | undefined;
+    getDefaultModel: () => DshDefaultModelServiceLike | undefined;
+    getRecentTurns?: () => number;
+  }) {
+    this.store = opts.store;
+    this.sessionQuery = opts.sessionQuery;
+    this.getLlm = opts.getLlm;
+    this.getDefaultModel = opts.getDefaultModel;
+    this.getRecentTurns = opts.getRecentTurns ?? (() => 5);
+  }
+
+  getStatus(): {
+    available: boolean;
+    model?: string;
+    cachedSummaries: number;
+    eligibleSessions: number;
+    pendingIdleCount: number;
+  } {
+    const llm = this.getLlm();
+    const sel = this.safeDefaultSelection();
+    const available = Boolean(llm && typeof llm.prepareCall === "function");
+    return {
+      available,
+      model: sel ? `${sel.provider}/${sel.model}` : undefined,
+      cachedSummaries: this.store.countLlmSummaries(),
+      eligibleSessions: this.store.countEligibleSessionsForLlmSummary(),
+      pendingIdleCount: this.idleTimers.size + this.queue.length,
+    };
+  }
+
+  /** 标记某会话正在活跃对话，立刻取消其尚未触发的空闲总结倒计时 */
+  markActive(sessionId: string): void {
+    this.lastGlobalActivityAt = Date.now();
+    if (!sessionId) return;
+    const prev = this.idleTimers.get(sessionId);
+    if (prev) {
+      clearTimeout(prev);
+      this.idleTimers.delete(sessionId);
+    }
+  }
+
+  /** 会话空闲防抖调度：连续追问会顺延计时，安静满 idleDelayMs 后才概括一次 */
+  scheduleWhenIdle(sessionId: string, idleDelayMs = 180_000): void {
+    if (this.disposed || !sessionId) return;
+    this.lastGlobalActivityAt = Date.now();
+    const prev = this.idleTimers.get(sessionId);
+    if (prev) clearTimeout(prev);
+
+    const safeDelay = Math.max(1_000, Math.min(idleDelayMs, 3_600_000));
+    const timer = setTimeout(() => {
+      this.idleTimers.delete(sessionId);
+      if (!this.disposed) {
+        this.enqueueBackground(sessionId);
+      }
+    }, safeDelay);
+    timer.unref?.();
+    this.idleTimers.set(sessionId, timer);
+  }
+
+  /** 定时低频巡检：仅在全局安静且非队列执行中时，温和补齐少量空闲未概括会话 */
+  async runIdleSweep(opts?: {
+    batchSize?: number;
+    minIdleMs?: number;
+    globalQuietMs?: number;
+  }): Promise<{ skippedReason?: string; summarized: number; failed: number }> {
+    if (this.disposed) return { skippedReason: "disposed", summarized: 0, failed: 0 };
+    if (this.sweeping || this.draining) return { skippedReason: "busy", summarized: 0, failed: 0 };
+    const globalQuietMs = opts?.globalQuietMs ?? 30_000;
+    if (this.lastGlobalActivityAt > 0 && Date.now() - this.lastGlobalActivityAt < globalQuietMs) {
+      return { skippedReason: "user_active", summarized: 0, failed: 0 };
+    }
+    const st = this.getStatus();
+    if (!st.available) return { skippedReason: "llm_unavailable", summarized: 0, failed: 0 };
+
+    const batchSize = Math.max(1, Math.min(opts?.batchSize ?? 3, 10));
+    const minIdleMs = Math.max(0, opts?.minIdleMs ?? 180_000);
+    const candidates = this.store.listRecentSessionIdsForLlmSummary(batchSize, minIdleMs);
+    if (candidates.length === 0) {
+      return { skippedReason: "all_caught_up", summarized: 0, failed: 0 };
+    }
+
+    this.sweeping = true;
+    let summarized = 0;
+    let failed = 0;
+    let lastModel = st.model ?? "";
+    let lastErr = "";
+    try {
+      for (const sid of candidates) {
+        if (this.disposed) break;
+        // 巡检期间若用户恢复输入，立刻礼让退出
+        if (this.lastGlobalActivityAt > 0 && Date.now() - this.lastGlobalActivityAt < globalQuietMs) {
+          break;
+        }
+        const res = await this.summarizeSession(sid, { force: false, timeoutMs: 25_000 }).catch(
+          (err): LlmSummaryOutcome => ({
+            ok: false,
+            sessionId: sid,
+            summary: "",
+            decision: "",
+            model: lastModel,
+            cached: false,
+            reason: err instanceof Error ? err.message : String(err),
+          }),
+        );
+        if (res.model) lastModel = res.model;
+        if (res.ok && !res.cached) summarized++;
+        else if (!res.ok) {
+          failed++;
+          if (res.reason) lastErr = res.reason;
+        }
+        if (this.disposed) break;
+        await new Promise<void>((r) => {
+          const t = setTimeout(r, 1200);
+          t.unref?.();
+        });
+      }
+      this.store.setSyncState(
+        "llm_summary",
+        {
+          available: true,
+          model: lastModel,
+          mode: "idle_sweep",
+          summarized,
+          failed,
+          cachedTotal: this.store.countLlmSummaries(),
+        },
+        summarized > 0 || failed === 0,
+        lastErr
+          ? `idle_sweep ok=${summarized}, fail=${failed}, err=${lastErr}`
+          : `idle_sweep ok=${summarized}, cached=${this.store.countLlmSummaries()} (${lastModel})`,
+      );
+      return { summarized, failed };
+    } finally {
+      this.sweeping = false;
+    }
+  }
+
+  private safeDefaultSelection(): { provider: string; model: string } | null {
+    try {
+      const sel = this.getDefaultModel()?.currentSelection?.();
+      const provider = sel?.provider?.trim();
+      const model = sel?.model?.trim();
+      if (provider && model) return { provider, model };
+    } catch {
+      // Ignore model service errors
+    }
+    return null;
+  }
+
+  private async resolveModelRoute(
+    llm: DshLlmServiceLike,
+  ): Promise<{ provider: string; model: string } | null> {
+    const def = this.safeDefaultSelection();
+    if (def) return def;
+
+    if (typeof llm.listProviders === "function" && typeof llm.listModels === "function") {
+      try {
+        const providers = llm.listProviders();
+        for (const p of providers) {
+          const models = await llm.listModels(p.id);
+          if (models.length > 0 && models[0]?.id) {
+            return { provider: p.id, model: models[0].id };
+          }
+        }
+      } catch {
+        // Ignore catalog errors
+      }
+    }
+    return null;
+  }
+
+  async summarizeSession(
+    sessionId: string,
+    opts?: { force?: boolean; timeoutMs?: number; recentTurns?: number },
+  ): Promise<LlmSummaryOutcome> {
+    if (!sessionId) {
+      return {
+        ok: false,
+        sessionId,
+        summary: "",
+        decision: "",
+        model: "",
+        cached: false,
+        reason: "missing sessionId",
+      };
+    }
+
+    const existingPromise = this.inflight.get(sessionId);
+    if (existingPromise) return existingPromise;
+
+    const run = this.doSummarizeSession(sessionId, opts);
+    this.inflight.set(sessionId, run);
+    try {
+      return await run;
+    } finally {
+      this.inflight.delete(sessionId);
+    }
+  }
+
+  private async doSummarizeSession(
+    sessionId: string,
+    opts?: { force?: boolean; timeoutMs?: number; recentTurns?: number },
+  ): Promise<LlmSummaryOutcome> {
+    const existingSum = this.store.getSessionSummaries([sessionId])[sessionId];
+    const currentSeq = existingSum?.capturedThroughSeq ?? 0;
+    const cached = this.store.getLlmSummaryCache([sessionId])[sessionId];
+
+    if (!opts?.force && cached && cached.summary && cached.throughSeq >= currentSeq) {
+      return {
+        ok: true,
+        sessionId,
+        summary: cached.summary,
+        decision: cached.decision,
+        model: cached.modelId,
+        cached: true,
+      };
+    }
+
+    const llm = this.getLlm();
+    if (!llm || typeof llm.prepareCall !== "function") {
+      return {
+        ok: false,
+        sessionId,
+        summary: existingSum?.summary ?? "",
+        decision: existingSum?.decision ?? "",
+        model: "",
+        cached: false,
+        reason: "DSH LLM 服务当前不可用",
+      };
+    }
+
+    const route = await this.resolveModelRoute(llm);
+    if (!route) {
+      return {
+        ok: false,
+        sessionId,
+        summary: existingSum?.summary ?? "",
+        decision: existingSum?.decision ?? "",
+        model: "",
+        cached: false,
+        reason: "未检测到可用的 DSH 默认模型",
+      };
+    }
+
+    let events: DshSessionEventLike[] = [];
+    if (this.sessionQuery?.readSession) {
+      try {
+        const loaded = await this.sessionQuery.readSession(sessionId);
+        events = loaded?.events ?? [];
+      } catch {
+        events = [];
+      }
+    }
+
+    const title = existingSum?.title || sessionId;
+    const recentTurns = opts?.recentTurns ?? this.getRecentTurns();
+    const { transcript, turnsUsed } = buildRecentTurnsTranscript(title, events, recentTurns);
+
+    let maxSeq = currentSeq;
+    for (const ev of events) {
+      if ((ev.seq ?? 0) > maxSeq) maxSeq = ev.seq ?? 0;
+    }
+
+    const finalInput =
+      turnsUsed > 0
+        ? transcript
+        : `会话标题：${title}\n现有记录：${existingSum?.summary || "无"}`;
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), opts?.timeoutMs ?? 25_000);
+    timer.unref?.();
+
+    try {
+      const prepared = await llm.prepareCall(route, controller.signal);
+      const modelId = `${prepared.config.provider}/${prepared.config.model}`;
+      let rawText = "";
+      let fallbackBlockText = "";
+
+      // 严格遵循 DSH 宿主契约：透传 ...prepared.config（不强覆写 temperature/maxTokens，兼容推理模型）
+      for await (const chunk of prepared.stream({
+        ...prepared.config,
+        system:
+          "你是桌面端会话列表的极简摘要助手。基于提供的最近几轮完整问答（用户+助手），提炼当前进展与结果。只返回严格 JSON，不要 Markdown 代码块，不要任何多余说明。",
+        messages: [
+          {
+            role: "user",
+            content: [
+              {
+                type: "text",
+                text: `请重点概括以下会话「最近 ${Math.max(1, turnsUsed)} 轮」做了什么、推进到哪一步以及最终结论，返回严格 JSON：\n{"summary":"35-80字中文概括，一句话自然串联用户目标、助手关键动作与最终结论/状态，禁止直接照抄用户原话，禁止'该会话讨论了'等套话","decision":"<=40字最新结论或当前状态，没有明确结论则留空字符串"}\n\n${finalInput}`,
+              },
+            ],
+          },
+        ],
+        signal: controller.signal,
+      })) {
+        if (chunk.type === "text-delta" && typeof chunk.text === "string") {
+          rawText += chunk.text;
+        } else if (
+          chunk.type === "block-end" &&
+          chunk.block?.type === "text" &&
+          typeof chunk.block.text === "string"
+        ) {
+          fallbackBlockText += chunk.block.text;
+        }
+      }
+
+      const parsed = parseSummaryJson(rawText || fallbackBlockText);
+      if (!parsed) {
+        return {
+          ok: false,
+          sessionId,
+          summary: existingSum?.summary ?? "",
+          decision: existingSum?.decision ?? "",
+          model: modelId,
+          cached: false,
+          turnsUsed,
+          reason: "模型未返回有效摘要文本",
+        };
+      }
+
+      this.store.saveLlmSummaryCache({
+        sessionId,
+        throughSeq: maxSeq,
+        modelId,
+        summary: parsed.summary,
+        decision: parsed.decision,
+        summarizedAt: Date.now(),
+      });
+
+      return {
+        ok: true,
+        sessionId,
+        summary: parsed.summary,
+        decision: parsed.decision,
+        model: modelId,
+        cached: false,
+        turnsUsed,
+      };
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      return {
+        ok: false,
+        sessionId,
+        summary: existingSum?.summary ?? "",
+        decision: existingSum?.decision ?? "",
+        model: `${route.provider}/${route.model}`,
+        cached: false,
+        turnsUsed,
+        reason: msg,
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async summarizeRecent(limit = 15): Promise<BatchLlmSummaryOutcome> {
+    const safeLimit = Math.max(1, Math.min(limit, 30));
+    const llm = this.getLlm();
+    if (!llm || typeof llm.prepareCall !== "function") {
+      return {
+        ok: false,
+        total: 0,
+        summarized: 0,
+        skipped: 0,
+        failed: 0,
+        model: "",
+        reason: "DSH LLM 服务当前不可用",
+      };
+    }
+
+    const candidates = this.store.listRecentSessionIdsForLlmSummary(safeLimit);
+    let summarized = 0;
+    let skipped = 0;
+    let failed = 0;
+    let lastModel = this.getStatus().model ?? "";
+    let lastError = "";
+
+    for (const sid of candidates) {
+      if (this.disposed) break;
+      const res = await this.summarizeSession(sid, { force: false, timeoutMs: 25_000 });
+      if (res.model) lastModel = res.model;
+      if (res.ok) {
+        if (res.cached) skipped++;
+        else summarized++;
+      } else {
+        failed++;
+        if (res.reason) lastError = res.reason;
+      }
+    }
+
+    return {
+      ok: summarized > 0 || failed === 0,
+      total: candidates.length,
+      summarized,
+      skipped,
+      failed,
+      model: lastModel,
+      ...(candidates.length === 0
+        ? { reason: "最近活跃会话均已有最新 AI 摘要" }
+        : failed > 0 && summarized === 0 && lastError
+          ? { reason: lastError }
+          : {}),
+    };
+  }
+
+  /** 启动/热重载后的温和静默预热：串行、带间隔地为最近几条未缓存会话补齐多轮 AI 摘要 */
+  async warmupRecent(limit = 8): Promise<void> {
+    if (this.disposed) return;
+    const st = this.getStatus();
+    if (!st.available) {
+      this.store.setSyncState("llm_summary", { available: false }, false, "ctx.get('llm') unavailable or missing prepareCall");
+      return;
+    }
+    const candidates = this.store.listRecentSessionIdsForLlmSummary(Math.max(1, Math.min(limit, 12)));
+    this.store.setSyncState(
+      "llm_summary",
+      { available: true, model: st.model ?? "", queued: candidates.length },
+      true,
+      `Warmup started: ${candidates.length} candidates (model=${st.model ?? "auto"})`,
+    );
+    let okCount = 0;
+    let failCount = 0;
+    let lastErr = "";
+    let lastModel = st.model ?? "";
+    for (const sid of candidates) {
+      if (this.disposed) break;
+      const res = await this.summarizeSession(sid, { force: false, timeoutMs: 25_000 }).catch(
+        (err): LlmSummaryOutcome => ({
+          ok: false,
+          sessionId: sid,
+          summary: "",
+          decision: "",
+          model: lastModel,
+          cached: false,
+          reason: err instanceof Error ? err.message : String(err),
+        }),
+      );
+      if (res.model) lastModel = res.model;
+      if (res.ok) okCount++;
+      else {
+        failCount++;
+        if (res.reason) lastErr = res.reason;
+      }
+      this.store.setSyncState(
+        "llm_summary",
+        { available: true, model: lastModel, okCount, failCount },
+        okCount > 0 || failCount === 0,
+        lastErr ? `ok=${okCount}, fail=${failCount}, lastErr=${lastErr}` : `ok=${okCount}/${candidates.length} (${lastModel})`,
+      );
+      if (this.disposed) break;
+      await new Promise<void>((r) => {
+        const t = setTimeout(r, 800);
+        t.unref?.();
+      });
+    }
+  }
+
+  enqueueBackground(sessionId: string): void {
+    if (this.disposed || !sessionId) return;
+    if (!this.queue.includes(sessionId)) {
+      this.queue.push(sessionId);
+    }
+    if (!this.draining) {
+      void this.drainQueue();
+    }
+  }
+
+  private async drainQueue(): Promise<void> {
+    this.draining = true;
+    try {
+      while (!this.disposed && this.queue.length > 0) {
+        const sid = this.queue.shift()!;
+        await this.summarizeSession(sid, { force: false, timeoutMs: 25_000 }).catch(() => undefined);
+      }
+    } finally {
+      this.draining = false;
+    }
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    for (const t of this.idleTimers.values()) clearTimeout(t);
+    this.idleTimers.clear();
+    this.queue.length = 0;
+  }
+}

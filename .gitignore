@@ -1,0 +1,12 @@
+node_modules/
+lib/
+dist/
+docs/assets/
+docs/ui-review-codex.md
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.db-wal
+*.db-shm
+.DS_Store

@@ -1,0 +1,3 @@
+- insert:
+    - id: session-weave
+      name: '@nz_in_dva/dsh-session-weave'
