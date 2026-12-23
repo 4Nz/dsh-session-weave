@@ -48,5 +48,5 @@ for (const file of filesToSync) {
 
 const elapsedMs = Date.now() - startedAt;
 console.log(`[dev:sync] 完成 (${elapsedMs}ms)`);
-console.log(`  - Host (host-runtime.js): 正在运行的 DSH 桌面端将在 ~200ms 内自动热重载，无需退出重启`);
+console.log(`  - Host (host-runtime.js): 若插件 config 里设置了 hotReload: true 或 DSH_WEAVE_DEV_RELOAD=1，DSH 将在 ~200ms 内自动热重载`);
 console.log(`  - Client (client.js):     在 DSH 桌面端按 ⌘R 刷新窗口即可立即生效`);

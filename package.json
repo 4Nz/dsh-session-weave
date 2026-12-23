@@ -1,7 +1,8 @@
 {
   "name": "@nz_in_dva/dsh-session-weave",
   "version": "0.1.0",
-  "description": "Zero-intrusion session governance, CJK hybrid search, and knowledge graph context weaving plugin for DeepSeek Harness (DSH).",
+  "description": "Whale Weave (Session Weave): zero-intrusion session graph, CJK hybrid search, and native @session context weaving plugin for DeepSeek Harness (DSH).",
+  "icon": "./assets/icon.png",
   "keywords": [
     "deepseek",
     "harness",
@@ -23,9 +24,13 @@
   "license": "Apache-2.0",
   "files": [
     "lib",
+    "assets/icon.png",
+    "locale/*.json",
     "cordis.patch.yml",
     "README.md",
+    "README.en.md",
     "CHANGELOG.md",
+    "LICENSE",
     "docs/design-v2.1.md"
   ],
   "type": "module",
@@ -54,6 +59,8 @@
       "types": "./lib/store/index.d.ts",
       "import": "./lib/store/index.js"
     },
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./assets/icon.png",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json"
   },

@@ -1,2 +1,8 @@
-export const PLUGIN_NAME = "@nz_in_dva/dsh-session-weave";
-export const PLUGIN_VERSION = "0.1.0";
+import { readFileSync } from "node:fs";
+
+const pkg = JSON.parse(
+  readFileSync(new URL("../package.json", import.meta.url), "utf8"),
+) as { name: string; version: string };
+
+export const PLUGIN_NAME = pkg.name;
+export const PLUGIN_VERSION = pkg.version;

@@ -10,3 +10,5 @@ docs/ui-review-codex.md
 *.db-wal
 *.db-shm
 .DS_Store
+
+.npm-cache/

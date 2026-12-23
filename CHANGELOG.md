@@ -19,4 +19,8 @@
 - **Zero-Intrusion DSH Client UI**:
   - Real `list` slots only: `sidebar.session.row.hover`, `sidebar.workspaces.session.row.action`, `conversation.input.left`, `sidebar.footer.action`, `shell.overlay`, `settings.section`, `settings.section.icon`.
   - `⌘⇧G` (`Mod+Shift+G`) interactive radial SVG relationship graph + right inspector + edge curation + live composer draft bridge for native `@[label](dsh-session:<base64url>)` quota validation and cursor insertion.
-  - Native DSH Settings panel with health metrics, Conch sync trigger, L2 toggle, custom keywords, workspace opt-out, index rebuild, and JSON snapshot export.
+  - Native DSH Settings panel with health metrics, Conch sync trigger, L2 toggle, custom keywords, workspace opt-out, index refresh, and JSON snapshot export.
+- **DSH bundle packaging**:
+  - `locale/en.json` and `locale/zh.json` display metadata, `./locale/*.json` and `./icon` exports, a 384 px icon, and the Apache-2.0 `LICENSE` file.
+  - Chinese and English READMEs covering install, usage, data/privacy, configuration, and limits.
+  - `hotReload` is now off by default (opt in for local development); `PLUGIN_VERSION` is read from `package.json` at runtime.

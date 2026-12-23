@@ -1,91 +1,126 @@
-# @nz_in_dva/dsh-session-weave
+<p align="center">
+  <img src="https://raw.githubusercontent.com/4Nz/dsh-session-weave/main/logo.png" alt="鲸织 · Session Weave" width="200">
+</p>
 
-Zero-intrusion session governance, CJK hybrid search, and interactive knowledge graph context weaving plugin for **DeepSeek Harness (DSH)**.
+<h1 align="center">鲸织 · Session Weave</h1>
 
-## 核心特性
+<p align="center">给 DeepSeek Harness 加一层会话知识图谱、中文混合检索与原生 <code>@session</code> 引用：历史会话不再只是一条条孤岛，而是可以织回来的上下文。</p>
 
-1. **零侵入 DSH 集成**
-   - 绝不劫持原生 `⌘K` 检索，不替换 `sidebar.workspaces`、`conversation.input.attachments` 等 `single` 槽。
-   - 仅挂载 DSH 真实 `list` 插槽：
-     - `sidebar.session.row.hover`：2 行结论摘要 + ≤3 标签 + Conch Agent 徽标
-     - `sidebar.workspaces.session.row.action`：行尾 hover 图谱入口按钮
-     - `conversation.input.left`：输入框左侧入口 + 实时草稿桥接（自动统计输入框已有 `@session` 配额）
-     - `sidebar.footer.action`：侧栏底部快速入口
-     - `shell.overlay`：`⌘⇧G`（`Mod+Shift+G`）独立交互式 SVG 关系图谱与列表双模浮窗
-     - `settings.section` / `settings.section.icon`：原生设置页（健康度、Conch 状态、L2 开关、敏感工作区 Opt-Out、一键重建与导出）
-
-2. **纯图 `GraphStore` SPI + 单文件 SQLite（v1）**
-   - 基于 Node 24 内置 `node:sqlite`（`0o600` 权限、`STRICT` 表、`PRAGMA user_version` 迁移）。
-   - **1–2 跳确定性图遍历**：
-     - 第 1 跳：DSH 原生谱系边（`forked_from` / `subagent_of` / `side_of` / `rewound_from`，不物化 `same_cwd`）+ Conch `external_session` 结构中转直达。
-     - 第 2 跳：共享业务实体（自动启用小工作区防误杀保护 `ratio > 0.6 AND cnt >= 5 AND total >= 10` 与单实体扇出上限）。
-   - **Append-only 人工整理日志（`user_curation_log`）**：所有置顶、屏蔽、合并、静音操作持久化记录，重建派生索引或切换外部图库后无损回放。
-   - **自定义图数据库扩展（v2+）**：通过 Cordis 服务 `ctx.provide("sessionGraphStoreProvider", provider)` 接入 Kuzu / Neo4j 等后端，并使用内置 `runGraphStoreConformanceSuite` 黄金数据集自检。
-
-3. **三路中文合并检索**
-   - 插件私有小语料（≤2 字走 `instr/LIKE` 解决 `trigram`/`unicode61` 漏召回，≥3 字走 FTS5 `trigram`）
-   - 索引级实体别名精确召回（`getSessionsByEntityIds`）
-   - 原生 `ctx.sessionQuery.searchSessions`（兼容 `SEARCH_DISABLED` 优雅降级）
-
-4. **Conch 只读整表快照 Diff**
-   - `readOnly: true` + `busy_timeout=5000`（禁 `immutable=1`，兼容 WAL），`user_version >= 13` 与必需列门禁。
-   - 自动读取 `agent-aliases.json` 展示友好 Agent 昵称，路由重绑自动打 `source_gone` + `valid_to` 时态墓碑，绝不读取 `content`/`body` 正文列。
-
-5. **原生 `@session` 引用优先**
-   - 插入前自动扫描当前输入框草稿中已有的 `@[...](dsh-session:...)` 数量，严格按运行时 `maxReferences` 扣减剩余配额并转义 `]` / `)` 括号字符，防止超限中断已接受的 turn。
+<p align="center"><a href="./README.en.md">English</a> | 简体中文</p>
 
 ---
 
-## 目录结构
+## 安装
+
+要求：DeepSeek Harness `>=0.3.0-rc.1 <0.4.0`，Node.js `>=24.0.0`（使用内置 `node:sqlite`）。
+
+Web profile 用 CLI 安装：
+
+```bash
+dsh plugin --profile web add @nz_in_dva/dsh-session-weave
+```
+
+Desktop 端：侧栏 **插件 → 添加插件**，输入 `@nz_in_dva/dsh-session-weave`，安装完成后重启 DSH。重启后可从 **设置 → 鲸织** 进入插件。
+
+卸载：
+
+```bash
+dsh plugin --profile web remove @nz_in_dva/dsh-session-weave
+```
+
+Desktop 端在插件页卸载并重启。插件数据保存在 `~/.dsh/plugins/session-weave/`，需要彻底清理时手动删除该目录即可（卸载后建议一并删除，下次安装会重新建立派生索引）。
+
+## 能做什么
+
+- **侧栏会话标签与悬停摘要**：在会话标题下方显示 2 行结论摘要、最多 3 个实体标签和协同 Agent 徽标；鼠标悬停会话卡片时显示最近一次 AI 摘要。
+- **交互式关系图谱（`⌘⇧G` / `Mod+Shift+G`）**：独立浮窗里查看会话的 1–2 跳关系，右侧检查器可看结论、决策与涉及文件，支持置顶、屏蔽边、合并实体、静音等整理操作，并把历史会话以原生 `@[标题](dsh-session:...)` 引用插入当前输入框。
+- **原生 `@session` 引用**：自动统计当前草稿里已有的 `@session` 数量，按宿主 `maxReferences` 扣减剩余配额（默认最多 3 个），并转义标题里的 `]` / `)`，避免超出上限打断已接受的 turn。
+- **中文混合检索**：插件私有小语料走 `LIKE`（≤2 字）与 FTS5 `trigram`（≥3 字），叠加别名精确命中与原生 `ctx.sessionQuery.searchSessions`，后者不可用时自动降级。
+- **Conch 协同会话关联（可选）**：如果安装了同作者的 Conch（`~/.dsh/agent-relay/agent-relay.sqlite`），以只读快照 diff 的方式把跨 Agent 的转发/订阅关系织进会话图；未安装时静默跳过，不影响其他功能。
+- **Agent 工具**：注册 `read_weave_session`（按需读取一条被引用会话的摘要或全文）与 `manage_session_tags`（整理会话标签）。
+- **纯图 `GraphStore` SPI**：内置单文件 SQLite 实现；第三方插件可通过 Cordis 服务 `sessionGraphStoreProvider` 提供 Kuzu / Neo4j 等后端，并用内置的 `runGraphStoreConformanceSuite` 做一致性验收。
+- **原生设置页**：健康度、索引统计、Conch 同步、L2 实体、自定义关键词、敏感工作区排除、刷新索引、导出带 SHA-256 校验和的 JSON 快照。
+
+## 数据、权限与隐私
+
+- **读取**：通过 DSH 的 `sessionQuery` 读取本机会话列表、标题与摘要，并在开启 AI 摘要时读取最近几轮对话内容用于概括。不会修改 DSH 的会话数据。
+- **写入**：只写 `~/.dsh/plugins/session-weave/graph.db`（SQLite，`0o600`）与同目录的 `settings.json`。导出的快照 JSON 由用户自己选择保存位置。
+- **Conch（可选）**：只读打开 `~/.dsh/agent-relay/agent-relay.sqlite`，不读取 `content`/`body` 正文列；可通过配置 `conchDbPath` 改路径。
+- **LLM 摘要（默认开启，可关闭）**：使用 DSH 当前配置的默认模型（`ctx.get("llm")` + `agentDefaultModel`），把最近 `llmSummaryTurns`（默认 5）轮对话发给该模型做概括。这会把会话内容发送给你选定的模型提供商；不想外发时请到「设置 → 鲸织」关闭「会话空闲自动概括与定时补漏」，或排除敏感工作区。
+- **网络**：插件自身不发起外部请求，也不上报遥测。HTTP 路由只挂在 DSH 的 authenticated connection 上（`/api/session-weave/*`），没有独立监听端口。
+- **工作区 Opt-Out**：可在设置页排除指定工作区，排除后其派生数据会立即清理，不再被索引。
+- **L2 实体提取**：默认关闭；开启后仅用规则从本地文本补代码文件路径与 SQL 表名（单会话最多 10 个），不额外调用模型。
+
+## 配置
+
+### 设置页（推荐）
+
+打开 **设置 → 鲸织**：
+
+| 项 | 默认 | 说明 |
+| --- | --- | --- |
+| 侧栏会话下方显示实体标签 | 开 | 关闭后侧栏行不再显示标签 |
+| 悬停会话卡片显示 AI 摘要 | 开 | 悬停时显示最近一次摘要 |
+| 会话空闲自动概括与定时补漏 | 开 | 调用当前默认模型生成摘要；可调轮数、空闲延迟、补漏间隔 |
+| 关联同代码文件与数据表会话 | 关 | L2 实体（代码文件、SQL 表名） |
+| 关联跨 Agent 协同会话 | 开 | 读取 Conch 的只读 SQLite |
+| 自定义关键词 | 空 | 额外参与规则实体提取 |
+| 排除工作区 | 空 | 敏感工作区不建立派生索引 |
+| 默认跳数 | 1 | 可选 1 或 2 跳 |
+| 引用上限覆盖 | 跟随宿主 | 1–20 之间可覆盖 `maxReferences` |
+
+### 插件 config（`cordis.patch.yml`）
+
+通常不需要改；高级用法可在 profile 的插件行里覆盖：
+
+```yaml
+- insert:
+    - id: session-weave
+      name: '@nz_in_dva/dsh-session-weave'
+      config:
+        dbPath: ~/.dsh/plugins/session-weave/graph.db
+        conchDbPath: ~/.dsh/agent-relay/agent-relay.sqlite
+        enableConchSync: true
+        enableL2Identifiers: false
+        defaultMaxReferences: 3
+        # 仅本地开发用：显式打开后监听 lib/host-runtime.js 变更并挂 dev_reload
+        hotReload: false
+```
+
+其余可选字段：`settingsPath`、`runtimeModulePath`。
+
+## 本地开发
+
+```bash
+npm ci
+npm run verify:all   # typecheck + build + 全部单元测试 + M0 只读实测
+npm pack --dry-run   # 检查将发布哪些文件
+```
+
+在已挂载到 profile 的 checkout 开发时，把插件 config 的 `hotReload` 设为 `true`（或设置环境变量 `DSH_WEAVE_DEV_RELOAD=1`），再执行：
+
+```bash
+npm run dev:sync     # 构建并原子覆盖已安装目录的 host-runtime.js / client.js
+```
+
+Host 会热重载运行时，客户端刷新窗口（`⌘R`）即可看到新 UI。发布模式默认关闭热重载。
+
+### 目录结构
 
 ```text
 src/
   index.ts                 # Cordis Host 入口（事件监听、回填、Conch 同步、Cordis SPI）
   api.ts                   # DSH connection.fetch 认证 RPC 桥接（/api/session-weave/*）
   client.ts                # Cordis Client 入口（零侵入 list 槽位 + ⌘⇧G 快捷键）
-  store/
-    graph-store.ts         # 纯图 GraphStore SPI 与 GraphStoreProvider 契约
-    migrations.ts          # PRAGMA user_version 迁移与 STRICT DDL
-    sqlite-store.ts        # node:sqlite 实现（CTE 子图、小语料检索、SHA-256 快照）
-    conformance.ts         # 可复用的 GraphStore SPI 一致性验证套件
-  indexer/
-    entity-resolver.ts     # 确定性 SHA-256 实体 ID、kind_family 别名隔离、Dice 合并建议
-    rule-extractor.ts      # 零 LLM 规则种子提取（默认 1–3 自然实体 + 可选 L2 上限 10）
-    conch-adapter.ts       # Conch agent-relay.sqlite 只读整表快照 diff 适配器
-    session-sync.ts        # DSH 实时会话回填、谱系提取、分叉增量与日志 relayed_to 提取
-    search.ts              # 三路中文合并检索
-  services/
-    mention.ts             # 原生 @session mention 编码、转义与配额规划
-    settings-store.ts      # 本地持久化设置（0o600 原子写 + Opt-Out 隔离）
-    weave-service.ts       # 13 个 Host RPC 端点编排
-  client/
-    rpc.ts                 # DSH 3 参 RPC 桥接（rpc.call("/api", ...)）与 ComposerBridge
-    styles.ts              # 复用 DSH --dsw-alias-* 令牌样式表
-    overlay-modal.ts       # 交互式 SVG 关系图谱 + 检查器 + 边整理 + 配额注入底栏
-    settings-panel.ts      # DSH 原生设置页 UI
-docs/
-  design-v2.1.md           # 完整架构与评审定稿文档
-scripts/
-  build.mjs                # Host tsc + Client tsdown (window.__ModuleLoader__.load) 构建
-  m0-verify.mjs            # 全只读本机实测验证脚本
+  store/                   # GraphStore SPI、SQLite 实现、迁移、一致性套件
+  indexer/                 # 实体解析、规则提取、Conch 只读适配、会话回填、检索
+  services/                # mention 配额、设置、RPC 编排、LLM 摘要、引用上下文
+  client/                  # 关系图浮窗、设置页、样式、RPC 桥
+docs/design-v2.1.md        # 完整架构与评审定稿
+scripts/                   # 构建、开发同步、M0 只读验证
 ```
 
----
-
-## 本地开发与验证
-
-```bash
-npm install
-npm run verify:all   # 等价于 typecheck + build + 全部单元测试 + M0 实机只读验证
-```
-
-打包检查（干跑，不发布）：
-
-```bash
-npm pack --dry-run
-```
-
-## 自定义图数据库扩展示例（SPI）
+## 自定义图数据库（SPI）
 
 第三方 DSH 插件可实现 `GraphStoreProvider` 并通过 Cordis 提供：
 
@@ -106,14 +141,18 @@ export function apply(ctx) {
 }
 ```
 
-## 最后一步：本地挂载到 DSH Desktop / 发布（按需执行）
+## 兼容性与限制
 
-```bash
-# 本地挂载至 DSH desktop profile 测试
-dsh plugin --profile desktop add /path/to/dsh-session-weave
+- 需要 DSH `0.3.x`（`engines.dsh: >=0.3.0-rc.1 <0.4.0`）与 Node.js 24；低版本宿主未验证。
+- 当前内置后端是本地单文件 SQLite（派生索引）；`sessionGraphStoreProvider` 的自定义后端仍以 SQLite 作缓存。
+- 检索是词法 / FTS5 trigram 路线，不含向量 embedding。
+- 会话图默认 1 跳，可在设置中调为 2 跳；共享实体有扇出上限与小工作区保护，避免 hub 噪音。
+- 首次安装或开启大历史回填时，索引需要一些时间；可在设置页点「刷新索引」。
+- LLM 摘要依赖 DSH 已配置可用的默认模型；未配置时跳过并保持其他功能可用。
+- 未安装 Conch 时，跨 Agent 关联会自动跳过。
 
-# 发布到 npm（需先完成 npm login 与版本号确认）
-npm publish --access public
-```
+架构与评审记录见 [docs/design-v2.1.md](./docs/design-v2.1.md)。
 
-详细产品与技术方案见 [docs/design-v2.1.md](./docs/design-v2.1.md)。
+## 许可
+
+[Apache-2.0](./LICENSE)

@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "鲸织 · Session Weave",
+    "description": "把 DeepSeek Harness 的会话历史织成本地知识图谱与中文混合检索索引。侧栏会话行显示实体标签与悬停摘要；按 ⌘⇧G 打开交互式关系图谱并插入原生 @session 引用；在「设置 → 鲸织」管理索引、可选的 Conch 同步、LLM 摘要、工作区排除、刷新索引与快照导出。插件读取本地会话数据，在 ~/.dsh/plugins/session-weave 写入 graph.db 与 settings.json，可选只读 Conch 的 SQLite 数据库，并可能在启用 LLM 摘要时把最近几轮会话发给当前配置的模型。除此之外不发起网络请求。",
+    "detail": "README.md"
+  }
+}

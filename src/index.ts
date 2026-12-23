@@ -34,7 +34,7 @@ function getFileFingerprint(filePath: string): string | null {
  * 轻量稳定 Cordis 代理壳：
  * - 一次性向 DSH connection.fetch 注册 /api/session-weave/* 路由
  * - 通过动态带版本查询串 import("./host-runtime.js?v=...") 加载单文件 ESM 运行时
- * - 监听 lib/host-runtime.js 变更（原子覆盖/重命名），自动释放旧 SQLite/定时器并无缝热切换
+ * - 可选热更新：默认关闭；config.hotReload === true 或 DSH_WEAVE_DEV_RELOAD=1 时监听文件并挂出 dev_reload
  */
 export function apply(ctx: HostContextLike, config: WeavePluginConfig = {}): void {
   const runtimePath =
