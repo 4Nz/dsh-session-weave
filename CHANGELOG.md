@@ -24,3 +24,11 @@
   - `locale/en.json` and `locale/zh.json` display metadata, `./locale/*.json` and `./icon` exports, a 384 px icon, and the Apache-2.0 `LICENSE` file.
   - Chinese and English READMEs covering install, usage, data/privacy, configuration, and limits.
   - `hotReload` is now off by default (opt in for local development); `PLUGIN_VERSION` is read from `package.json` at runtime.
+- **Agent query tools**:
+  - `search_weave_sessions`: CJK/entity hybrid search over past sessions with opt-out filtering, bounded hits, and matched-by source labels.
+  - `get_weave_relations`: 1–2 hop neighbours via native lineage, shared entities, and Conch relay, each with a human-readable reason.
+  - Both are read-only and registered alongside `read_weave_session` / `manage_session_tags`.
+- **Optional MCP service**:
+  - A Streamable HTTP MCP server (`@modelcontextprotocol/sdk`) toggled by `config.enableMcp` (off by default), bound to `127.0.0.1:16800` by default.
+  - Exposes `search_weave_sessions`, `get_weave_relations`, and `read_weave_session` for Claude Code / Codex / Antigravity / Hermes / Doubao and other MCP clients.
+
