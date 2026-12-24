@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -31,8 +31,17 @@ for (const file of filesToSync) {
   const dstPath = join(targetLibDir, file);
   const tmpPath = join(targetLibDir, `.${file}.tmp.${process.pid}.${Date.now()}`);
   const content = readFileSync(srcPath);
-  writeFileSync(tmpPath, content);
-  renameSync(tmpPath, dstPath);
+  try {
+    writeFileSync(tmpPath, content);
+    renameSync(tmpPath, dstPath);
+  } catch (err) {
+    try {
+      if (existsSync(tmpPath)) unlinkSync(tmpPath);
+    } catch {
+      // Ignore cleanup error
+    }
+    throw err;
+  }
   const kb = (statSync(dstPath).size / 1024).toFixed(1);
   console.log(`[dev:sync] synced ${file} (${kb} KB) -> ${dstPath}`);
 }

@@ -28,7 +28,6 @@ export function inferKindFamily(kind: EntityKind): KindFamily {
     kind === "file" ||
     kind === "table" ||
     kind === "doc" ||
-    kind === "service" ||
     kind === "external_session"
   ) {
     return "identifier";
@@ -68,33 +67,6 @@ export function deterministicEntityId(
     .digest("hex")
     .slice(0, 16);
   return `ent_${digest}`;
-}
-
-/**
- * 字符二元组 Dice 相似度（仅用于自然语言类实体生成人工合并建议，不用于自动静默合并）
- */
-export function bigramDiceSimilarity(a: string, b: string): number {
-  const s1 = a.trim().toLowerCase().replace(/\s+/g, "");
-  const s2 = b.trim().toLowerCase().replace(/\s+/g, "");
-  if (!s1 || !s2) return 0;
-  if (s1 === s2) return 1;
-  if (s1.length < 2 || s2.length < 2) return 0;
-
-  const grams1 = new Map<string, number>();
-  for (let i = 0; i < s1.length - 1; i++) {
-    const g = s1.slice(i, i + 2);
-    grams1.set(g, (grams1.get(g) ?? 0) + 1);
-  }
-  let intersection = 0;
-  for (let i = 0; i < s2.length - 1; i++) {
-    const g = s2.slice(i, i + 2);
-    const cnt = grams1.get(g) ?? 0;
-    if (cnt > 0) {
-      intersection++;
-      grams1.set(g, cnt - 1);
-    }
-  }
-  return (2 * intersection) / (s1.length - 1 + (s2.length - 1));
 }
 
 export class EntityResolver {
@@ -146,29 +118,5 @@ export class EntityResolver {
       alias,
       reused: existingId !== null,
     };
-  }
-
-  /**
-   * 为新提取的自然语言类实体寻找人工确认合并建议（永不自动静默合并）
-   */
-  async findMergeSuggestions(
-    workspaceId: string,
-    newEntity: EntityRecord,
-    opts?: { minDice?: number },
-  ): Promise<Array<{ targetId: string; targetName: string; diceScore: number }>> {
-    if (newEntity.kindFamily !== "natural") return [];
-    const minDice = opts?.minDice ?? 0.65;
-    const top = await this.store.listWorkspaceTopEntities(workspaceId, 60);
-    const out: Array<{ targetId: string; targetName: string; diceScore: number }> = [];
-
-    for (const other of top) {
-      if (other.id === newEntity.id || other.kindFamily !== "natural") continue;
-      if (this.store.isMergeBlocked(newEntity.id, other.id)) continue;
-      const score = bigramDiceSimilarity(newEntity.canonicalName, other.canonicalName);
-      if (score >= minDice) {
-        out.push({ targetId: other.id, targetName: other.canonicalName, diceScore: score });
-      }
-    }
-    return out.sort((a, b) => b.diceScore - a.diceScore).slice(0, 3);
   }
 }

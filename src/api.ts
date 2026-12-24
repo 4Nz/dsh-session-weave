@@ -25,7 +25,8 @@ function registerJsonRpcRoute(
     methods: ["POST"],
     requestBody: "buffered",
     async fetch(request) {
-      if (request.headers.get("content-type")?.split(";")[0].trim() !== "application/json") {
+      const mediaType = request.headers.get("content-type")?.split(";")[0].trim().toLowerCase();
+      if (mediaType !== "application/json") {
         return new Response("需要 application/json", { status: 415 });
       }
       let body: unknown;
@@ -47,7 +48,18 @@ function registerJsonRpcRoute(
       ) {
         return new Response("RPC envelope 无效", { status: 400 });
       }
-      const result = await handler(env.payload);
+      let result: WeaveResult;
+      try {
+        result = await handler(env.payload);
+      } catch (error) {
+        result = {
+          ok: false,
+          error: {
+            code: "INTERNAL_ERROR",
+            message: error instanceof Error ? error.message : String(error),
+          },
+        };
+      }
       return Response.json({
         type: "server-response",
         rpcId: env.rpcId,

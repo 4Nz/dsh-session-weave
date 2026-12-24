@@ -4,6 +4,7 @@ import { ConchSnapshotAdapter } from "./indexer/conch-adapter.js";
 import type { NativeSearchProvider } from "./indexer/search.js";
 import {
   DshSessionIndexer,
+  isInternalBackgroundSession,
   type DshSessionEventLike,
   type DshSessionHeaderLike,
   type DshSessionQueryLike,
@@ -122,7 +123,7 @@ export function createWeaveHostRuntime(
         isCustomProvider: false,
       };
 
-  const conchAdapter = new ConchSnapshotAdapter(conchDbPath, store);
+  const conchAdapter = new ConchSnapshotAdapter(conchDbPath, store, settingsStore);
   const sessionIndexer = new DshSessionIndexer({
     store,
     settingsStore,
@@ -147,6 +148,7 @@ export function createWeaveHostRuntime(
 
   const llmSummarizer = new LlmSessionSummarizer({
     store,
+    settingsStore,
     sessionQuery: ctx.sessionQuery,
     getLlm: () =>
       typeof ctx.get === "function"
@@ -227,8 +229,17 @@ export function createWeaveHostRuntime(
 
       if (ev.type === "turn/end") {
         const curSettings = settingsStore.get();
-        if (curSettings.enableLlmSummary) {
-          llmSummarizer.scheduleWhenIdle(header.id, curSettings.llmIdleDelaySec * 1000);
+        const wsId = (header.workspaceId || header.cwd || "").trim();
+        const cwd = (header.cwd || "").trim();
+        const isOptOut = Boolean(
+          (wsId && settingsStore.isOptOut(wsId, cwd)) || (cwd && settingsStore.isOptOut(cwd)),
+        );
+        if (
+          curSettings.enableLlmSummary &&
+          !isOptOut &&
+          !isInternalBackgroundSession(header.id, titleHint ?? "", wsId)
+        ) {
+          llmSummarizer.scheduleWhenIdle(header.id, curSettings.llmIdleDelaySec * 1000, wsId, cwd);
         }
       }
     });
@@ -259,14 +270,19 @@ export function createWeaveHostRuntime(
       const p = payload as { agent?: { id?: string; session?: { id?: string } } } | undefined;
       const sid = p?.agent?.session?.id ?? p?.agent?.id ?? "";
       if (!sid) return decision;
-      const patched = await service.applyStagedRefsToStepMessages(sid, decision.messages, {
-        hasReadTool: readToolRegistered,
-      });
-      if (patched === decision.messages) return decision;
-      return {
-        ...decision,
-        messages: patched,
-      };
+      try {
+        const patched = await service.applyStagedRefsToStepMessages(sid, decision.messages, {
+          hasReadTool: readToolRegistered,
+        });
+        if (patched === decision.messages) return decision;
+        return {
+          ...decision,
+          messages: patched,
+        };
+      } catch (err) {
+        ctx.logger?.warn?.("[session-weave] agent/pre-step injection skipped: %s", String(err));
+        return decision;
+      }
     });
     if (typeof offPreStep === "function") eventDisposers.push(offPreStep);
   }
@@ -300,30 +316,36 @@ export function createWeaveHostRuntime(
 
       conchTimer = setInterval(() => {
         if (!disposed && settingsStore.get().enableConchSync) {
-          void service.syncConch();
+          void service.syncConch().catch(() => undefined);
         }
       }, 60_000);
       conchTimer.unref?.();
 
       // 定期对账归档与已删除会话（每 5 分钟）
       reconcileTimer = setInterval(() => {
-        if (!disposed) void sessionIndexer.syncAllSessions();
+        if (!disposed) void sessionIndexer.syncAllSessions().catch(() => undefined);
       }, 300_000);
       reconcileTimer.unref?.();
 
-      // 定时低频空闲补漏心跳（每 60s 检查一次是否到达用户设定的 llmSweepIntervalMin，改配置即时生效）
+      // 定时低频空闲补漏心跳（每 60s 检查一次；若因用户活跃/繁忙跳过则不推迟下轮冷却）
       llmSweepHeartbeat = setInterval(() => {
         if (disposed) return;
         const s = settingsStore.get();
         if (!s.enableLlmSummary || s.llmSweepIntervalMin <= 0) return;
         const intervalMs = s.llmSweepIntervalMin * 60_000;
         if (Date.now() - lastSweepAt < intervalMs) return;
-        lastSweepAt = Date.now();
-        void llmSummarizer.runIdleSweep({
-          batchSize: 3,
-          minIdleMs: s.llmIdleDelaySec * 1000,
-          globalQuietMs: 30_000,
-        });
+        void llmSummarizer
+          .runIdleSweep({
+            batchSize: 3,
+            minIdleMs: s.llmIdleDelaySec * 1000,
+            globalQuietMs: 30_000,
+          })
+          .then((res) => {
+            if (res.skippedReason !== "user_active" && res.skippedReason !== "busy") {
+              lastSweepAt = Date.now();
+            }
+          })
+          .catch(() => undefined);
       }, 60_000);
       llmSweepHeartbeat.unref?.();
 
@@ -343,7 +365,23 @@ export function createWeaveHostRuntime(
     service,
     ready,
     async call(endpoint: WeaveEndpoint, payload: unknown): Promise<WeaveResult> {
-      await storeInitPromise;
+      try {
+        await storeInitPromise;
+      } catch (err) {
+        return {
+          ok: false,
+          error: {
+            code: "STORE_INIT_FAILED",
+            message: err instanceof Error ? err.message : String(err),
+          },
+        };
+      }
+      if (disposed) {
+        return {
+          ok: false,
+          error: { code: "RUNTIME_DISPOSED", message: "鲸织运行时已卸载" },
+        };
+      }
       return service.call(endpoint, payload);
     },
     async dispose(): Promise<void> {
@@ -371,7 +409,13 @@ export function createWeaveHostRuntime(
         }
       }
       try {
-        await storeInitPromise;
+        await Promise.race([
+          ready,
+          new Promise<void>((resolve) => {
+            const t = setTimeout(resolve, 2500);
+            t.unref?.();
+          }),
+        ]);
       } catch {
         // Ignore init error during teardown
       }

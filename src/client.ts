@@ -10,6 +10,15 @@ import {
   type DshRpcClient,
   type InputActionsLike,
 } from "./client/rpc.js";
+import {
+  findClosestComposerCard,
+  findClosestSessionRow,
+  findSessionRowById,
+  findViewOptionsMenuViewport,
+  isSessionArchivedInHost,
+  openSessionSafely,
+  resolveActiveSessionId,
+} from "./client/host-dom-adapter.js";
 import { ensureWeaveStyles } from "./client/styles.js";
 import {
   createOverlayController,
@@ -288,9 +297,7 @@ function WeaveTagEditorPopover(props: {
     let highlightedRow: HTMLElement | null = null;
     // 锚定在左侧对应会话行旁边并高亮该行；若未找到（如在图谱中唤起）则居中弹出
     if (typeof document !== "undefined" && typeof window !== "undefined") {
-      const row = document.querySelector<HTMLElement>(
-        `[data-row-key="session:${CSS.escape ? CSS.escape(targetSid) : targetSid}"]`,
-      );
+      const row = findSessionRowById(targetSid);
       const popW = 312;
       const popH = 280;
       if (row) {
@@ -578,9 +585,7 @@ function WeaveRowInlineTags(props: {
   const [rowEl, setRowEl] = React.useState<HTMLElement | null>(null);
 
   React.useLayoutEffect(() => {
-    const el = anchorRef.current?.closest?.('[data-row-key^="session:"]') as HTMLElement | null;
-    const matched =
-      el && el.getAttribute?.("data-row-key") === `session:${props.sessionId}` ? el : null;
+    const matched = findClosestSessionRow(anchorRef.current, props.sessionId);
     setRowEl((prev) => (prev === matched ? prev : matched));
   }, [props.sessionId, showTags]);
 
@@ -694,22 +699,6 @@ function WeaveRowInlineTags(props: {
     anchor,
     typeof createPortal === "function" ? createPortal(belowRow, rowEl) : null,
   );
-}
-
-function findViewOptionsMenuViewport(): HTMLElement | null {
-  if (typeof document === "undefined") return null;
-  const menus = document.querySelectorAll<HTMLElement>('[role="menu"]');
-  for (const menu of menus) {
-    const cls = typeof menu.className === "string" ? menu.className : "";
-    const isViewOptions =
-      /viewOptionsMenu/i.test(cls) ||
-      ((menu.textContent?.includes("分组方式") && menu.textContent?.includes("筛选会话")) ||
-        (menu.textContent?.includes("Group by") && menu.textContent?.includes("Archived")));
-    if (isViewOptions) {
-      return menu.querySelector<HTMLElement>('[role="presentation"]') ?? menu;
-    }
-  }
-  return null;
 }
 
 function MenuTagIcon() {
@@ -905,7 +894,7 @@ function WeaveSessionContextMenuSection(props: {
       "div",
       { className: "sw-vopt-label" },
       React.createElement("span", null, "会话增强"),
-      React.createElement("span", { className: "sw-vopt-badge" }, "Weave"),
+      React.createElement("span", { className: "sw-vopt-badge" }, "鲸织"),
     ),
     React.createElement(
       "button",
@@ -1080,7 +1069,7 @@ function WeaveInputLeftButton(props: {
   const stagedRefs = props.composerRefs.get(sid);
 
   React.useLayoutEffect(() => {
-    const card = btnRef.current?.closest?.("[data-composer-card]") as HTMLElement | null;
+    const card = findClosestComposerCard(btnRef.current);
     setCardEl((prev) => (prev === card ? prev : card));
   }, [sid, stagedRefs.length]);
 
@@ -1191,7 +1180,7 @@ function WeaveInputLeftButton(props: {
         type: "button",
         className: "sw-icon-btn",
         title: "打开鲸织（Session Weave）关联并引用历史会话 (⌘⇧G)",
-        "aria-label": "打开会话图谱（Session Weave）",
+        "aria-label": "打开鲸织（Session Weave）",
         onClick: () =>
           props.controller.open({
             view: "graph",
@@ -1210,20 +1199,6 @@ function WeaveInputLeftButton(props: {
 
 function WeavePanelNavIcon(props: { size?: number }) {
   return React.createElement(GraphIconSvg, { size: props.size ?? 16 });
-}
-
-function resolveActiveSessionId(ctx: ClientContextLike, composerBridge: ComposerBridge): string | undefined {
-  try {
-    const list = ctx.sessions?.list?.getSnapshot();
-    const activePanel = ctx.layout?.panelInfo?.getSnapshot()?.activePanelId ?? null;
-    if (list?.phase === "ready" && activePanel === null) {
-      const hit = Object.entries(list.byId).find(([, row]) => (row.retainedBy?.mainView ?? 0) > 0);
-      if (hit?.[0]) return hit[0];
-    }
-  } catch {
-    // Fallback to composer bridge
-  }
-  return composerBridge.getLatest()?.sessionId;
 }
 
 function safeSlotInject(
@@ -1350,7 +1325,8 @@ export function apply(ctx: ClientContextLike): void {
           tagEditor,
           embedded: true,
           getActiveSessionId: () => resolveActiveSessionId(ctx, composerBridge),
-          openSession: (id: string) => ctx.uiWorkspace?.openSession?.(id),
+          isSessionArchived: (id: string) => isSessionArchivedInHost(ctx, id),
+          openSession: (id: string) => openSessionSafely(ctx, id),
           onHoverInvalidate: (sid?: string) =>
             sid ? hoverCache.invalidate(sid) : hoverCache.invalidateAll(),
           onOpenTagEditor: (sessionId: string, title?: string) =>
@@ -1431,7 +1407,8 @@ export function apply(ctx: ClientContextLike): void {
           tagEditor,
           hoverCache,
           getActiveSessionId: () => resolveActiveSessionId(ctx, composerBridge),
-          openSession: (id: string) => ctx.uiWorkspace?.openSession?.(id),
+          isSessionArchived: (id: string) => isSessionArchivedInHost(ctx, id),
+          openSession: (id: string) => openSessionSafely(ctx, id),
           onHoverInvalidate: (sid?: string) =>
             sid ? hoverCache.invalidate(sid) : hoverCache.invalidateAll(),
           onOpenTagEditor: (sessionId: string, title?: string) =>

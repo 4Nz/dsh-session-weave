@@ -835,9 +835,13 @@ export const WEAVE_CSS = `
   border-radius: 4px;
   cursor: pointer;
 }
-.sw-link-btn:hover {
+.sw-link-btn:hover:not(:disabled) {
   background: var(--sw-hover);
   color: var(--sw-text);
+}
+.sw-link-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 /* 主体区 */

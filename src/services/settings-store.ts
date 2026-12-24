@@ -1,5 +1,16 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname } from "node:path";
+import { normalizeWorkspacePath } from "../shared/event-text.js";
 
 export interface WeaveSettings {
   enableConchSync: boolean;
@@ -38,6 +49,21 @@ function sanitizeStringList(input: unknown, maxLen = 64, maxItems = 100): string
   for (const raw of input) {
     if (typeof raw !== "string") continue;
     const clean = raw.trim().slice(0, maxLen);
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}
+
+function sanitizeWorkspaceList(input: unknown, maxLen = 1024, maxItems = 200): string[] {
+  if (!Array.isArray(input)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of input) {
+    if (typeof raw !== "string") continue;
+    const clean = normalizeWorkspacePath(raw).slice(0, maxLen);
     if (!clean || seen.has(clean)) continue;
     seen.add(clean);
     out.push(clean);
@@ -99,7 +125,7 @@ export function normalizeWeaveSettings(
         : [...base.customKeywords],
     optOutWorkspaces:
       r.optOutWorkspaces !== undefined
-        ? sanitizeStringList(r.optOutWorkspaces, 256, 200)
+        ? sanitizeWorkspaceList(r.optOutWorkspaces, 1024, 200)
         : [...base.optOutWorkspaces],
     defaultMaxHops:
       r.defaultMaxHops === 1 || r.defaultMaxHops === 2 ? r.defaultMaxHops : base.defaultMaxHops,
@@ -113,18 +139,30 @@ export function normalizeWeaveSettings(
 export class WeaveSettingsStore {
   private readonly filePath: string | null;
   private current: WeaveSettings;
+  private optOutSet: Set<string>;
+  readonly corruptedOnLoad: boolean;
 
   constructor(filePath?: string | null, initial?: Partial<WeaveSettings>) {
     this.filePath = filePath ?? null;
     this.current = normalizeWeaveSettings(initial, DEFAULT_WEAVE_SETTINGS);
+    let corrupted = false;
     if (this.filePath && existsSync(this.filePath)) {
       try {
         const parsed = JSON.parse(readFileSync(this.filePath, "utf8")) as Partial<WeaveSettings>;
         this.current = normalizeWeaveSettings(parsed, this.current);
       } catch {
-        // Ignore corrupted settings file and keep defaults
+        // 配置文件损坏时绝不静默清空隐私排除列表并立刻后台索引：保留备份并关闭自动 LLM 概括，等待用户确认
+        corrupted = true;
+        this.current = { ...this.current, enableLlmSummary: false, enableConchSync: false };
+        try {
+          copyFileSync(this.filePath, `${this.filePath}.corrupt.${Date.now()}`);
+        } catch {
+          // Ignore backup error
+        }
       }
     }
+    this.corruptedOnLoad = corrupted;
+    this.optOutSet = new Set(this.current.optOutWorkspaces.map(normalizeWorkspacePath));
   }
 
   get(): WeaveSettings {
@@ -136,25 +174,46 @@ export class WeaveSettingsStore {
   }
 
   update(patch: Partial<WeaveSettings>): WeaveSettings {
-    this.current = normalizeWeaveSettings(patch, this.current);
-    this.save();
+    const next = normalizeWeaveSettings(patch, this.current);
+    // 先原子落盘，成功后才提交内存状态，防止落盘失败导致内存与磁盘永久分裂
+    this.save(next);
+    this.current = next;
+    this.optOutSet = new Set(next.optOutWorkspaces.map(normalizeWorkspacePath));
     return this.get();
   }
 
-  isOptOut(workspaceId: string): boolean {
-    return Boolean(workspaceId && this.current.optOutWorkspaces.includes(workspaceId));
+  isOptOut(workspaceId: string, cwd?: string): boolean {
+    if (this.optOutSet.size === 0) return false;
+    if (workspaceId) {
+      const normWs = normalizeWorkspacePath(workspaceId);
+      if (normWs && this.optOutSet.has(normWs)) return true;
+    }
+    if (cwd) {
+      const normCwd = normalizeWorkspacePath(cwd);
+      if (normCwd && this.optOutSet.has(normCwd)) return true;
+    }
+    return false;
   }
 
-  private save(): void {
+  private save(snapshot: WeaveSettings): void {
     if (!this.filePath) return;
     mkdirSync(dirname(this.filePath), { recursive: true, mode: 0o700 });
-    const tmp = `${this.filePath}.tmp.${process.pid}`;
-    writeFileSync(tmp, `${JSON.stringify(this.current, null, 2)}\n`, { mode: 0o600 });
-    renameSync(tmp, this.filePath);
+    const tmp = `${this.filePath}.tmp.${process.pid}.${randomUUID()}`;
     try {
-      chmodSync(this.filePath, 0o600);
-    } catch {
-      // Ignore on non-POSIX filesystems
+      writeFileSync(tmp, `${JSON.stringify(snapshot, null, 2)}\n`, { mode: 0o600 });
+      renameSync(tmp, this.filePath);
+      try {
+        chmodSync(this.filePath, 0o600);
+      } catch {
+        // Ignore on non-POSIX filesystems
+      }
+    } catch (error) {
+      try {
+        if (existsSync(tmp)) unlinkSync(tmp);
+      } catch {
+        // Ignore temp file cleanup error
+      }
+      throw error;
     }
   }
 }

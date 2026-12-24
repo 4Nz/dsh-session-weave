@@ -128,6 +128,7 @@ export interface GraphReason {
 export interface SubgraphNodeHit {
   sessionId: string;
   workspaceId: string;
+  archived?: boolean;
   hop: number;
   score: number;
   updatedAt: number;

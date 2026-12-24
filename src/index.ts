@@ -39,7 +39,9 @@ function getFileFingerprint(filePath: string): string | null {
 export function apply(ctx: HostContextLike, config: WeavePluginConfig = {}): void {
   const runtimePath =
     config.runtimeModulePath ?? fileURLToPath(new URL("./host-runtime.js", import.meta.url));
-  const hotReloadEnabled = config.hotReload !== false;
+  const hotReloadEnabled =
+    config.hotReload === true ||
+    (config.hotReload !== false && process.env.DSH_WEAVE_DEV_RELOAD === "1");
 
   let disposed = false;
   let activeRuntime: WeaveHostRuntime | null = null;
@@ -107,7 +109,8 @@ export function apply(ctx: HostContextLike, config: WeavePluginConfig = {}): voi
       ctx.logger?.warn?.("[session-weave] runtime swap failed: %s", String(err));
     });
 
-    return task.then(() => swapped);
+    // 从已 catch 的 swapChain 派生返回值，避免 createWeaveHostRuntime 抛错时触发 Node 24 UnhandledPromiseRejection
+    return swapChain.then(() => swapped);
   };
 
   const dispatcher: WeaveDispatcherLike & {
@@ -185,13 +188,17 @@ export function apply(ctx: HostContextLike, config: WeavePluginConfig = {}): voi
       watcher = null;
     }
     unregisterApi();
-    swapChain = swapChain.then(async () => {
-      const prev = activeRuntime;
-      activeRuntime = null;
-      if (prev) {
-        await prev.dispose();
-      }
-    });
+    swapChain = swapChain
+      .then(async () => {
+        const prev = activeRuntime;
+        activeRuntime = null;
+        if (prev) {
+          await prev.dispose();
+        }
+      })
+      .catch((err) => {
+        ctx.logger?.warn?.("[session-weave] runtime cleanup error: %s", String(err));
+      });
     return swapChain;
   };
 

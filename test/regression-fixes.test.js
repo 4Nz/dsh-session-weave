@@ -1,0 +1,750 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { SqliteGraphStore } from "../lib/store/sqlite-store.js";
+import { DshSessionIndexer } from "../lib/indexer/session-sync.js";
+import { ConchSnapshotAdapter } from "../lib/indexer/conch-adapter.js";
+import { hybridSearchSessions } from "../lib/indexer/search.js";
+import { extractRuleEntities } from "../lib/indexer/rule-extractor.js";
+import { inferKindFamily } from "../lib/indexer/entity-resolver.js";
+import { WeaveService } from "../lib/services/weave-service.js";
+import { LlmSessionSummarizer } from "../lib/services/llm-summarizer.js";
+import { WeaveSettingsStore } from "../lib/services/settings-store.js";
+import {
+  createManageSessionTagsTool,
+  createReadWeaveSessionTool,
+} from "../lib/services/reference-context.js";
+import { escapeMentionLabel, planMentionInsertion } from "../lib/services/mention.js";
+import { registerWeaveApi } from "../lib/api.js";
+import {
+  canonicalizeAgentKey,
+  cleanMessageChunk,
+  normalizeWorkspacePath,
+  redactSensitiveTokens,
+} from "../lib/shared/event-text.js";
+import { clampInt, parseValidEdgeKey } from "../lib/shared/rpc-protocol.js";
+
+function createMockConchDb(dbPath, userVersion = 13) {
+  const db = new DatabaseSync(dbPath);
+  db.exec(`
+    PRAGMA journal_mode = WAL;
+    PRAGMA user_version = ${userVersion};
+    CREATE TABLE relay_bridge (
+      id TEXT PRIMARY KEY, agent TEXT, external_session_id TEXT, dsh_session_id TEXT, muted INTEGER
+    );
+    CREATE TABLE relay_subscription (
+      id TEXT PRIMARY KEY, agent TEXT, external_session_id TEXT, external_session_title TEXT,
+      external_cwd TEXT, dsh_session_id TEXT, status TEXT, topic TEXT, updated_at INTEGER
+    );
+    CREATE TABLE relay_bridge_batch (
+      id TEXT PRIMARY KEY, bridge_id TEXT, dsh_session_id TEXT, state TEXT, created_at INTEGER
+    );
+    CREATE TABLE relay_targeted_notification (
+      request_id TEXT PRIMARY KEY, agent TEXT, external_session_id TEXT, dsh_session_id TEXT, state TEXT, created_at INTEGER
+    );
+    CREATE TABLE relay_bridge_event (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT, bridge_id TEXT, kind TEXT, body TEXT, created_at INTEGER
+    );
+  `);
+  return db;
+}
+
+describe("Regression: incremental sync entity retention & skip-unchanged (C1 / C4)", () => {
+  it("retains earlier body entities on incremental follow-up turns and skips readSession when unchanged", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sw-reg-sync-"));
+    try {
+      const store = new SqliteGraphStore(join(dir, "graph.db"));
+      await store.init();
+
+      // 验证 SQLite 文件权限为 0600（POSIX）
+      if (process.platform !== "win32") {
+        const mode = statSync(join(dir, "graph.db")).mode & 0o777;
+        assert.equal(mode, 0o600, "graph.db must enforce 0600 permissions");
+      }
+
+      const settingsStore = new WeaveSettingsStore(join(dir, "settings.json"));
+      let sessionUpdatedAt = 1000;
+      const events = [
+        { seq: 1, type: "user/message", data: { text: "排查 Redis 与 PostgreSQL 连接池超时" } },
+      ];
+      let readCalls = 0;
+
+      const indexer = new DshSessionIndexer({
+        store,
+        settingsStore,
+        sessionQuery: {
+          async listSessions() {
+            return [
+              {
+                header: { id: "s-1", workspaceId: "ws-1", cwd: "/repo/app", origin: "root" },
+                updatedAt: sessionUpdatedAt,
+              },
+            ];
+          },
+          async readTitleSnapshots(ids) {
+            return ids.map((id) => ({
+              sessionId: id,
+              status: "fulfilled",
+              value: { title: { title: "排查连接问题" } },
+            }));
+          },
+          async readSession() {
+            readCalls += 1;
+            return { events: [...events] };
+          },
+        },
+      });
+
+      const r1 = await indexer.syncAllSessions();
+      assert.equal(r1.ok, true);
+      assert.equal(r1.indexed, 1);
+      assert.equal(readCalls, 1);
+
+      const ents1 = (await store.getSessionEntities(["s-1"]))["s-1"] ?? [];
+      assert.ok(ents1.some((e) => e.canonicalName === "Redis"));
+      assert.ok(ents1.some((e) => e.canonicalName === "PostgreSQL"));
+
+      // 第二次同步：updatedAt 未变，应直接跳过磁盘 readSession
+      const r2 = await indexer.syncAllSessions();
+      assert.equal(r2.ok, true);
+      assert.equal(readCalls, 1, "unchanged session must not re-read JSONL from disk");
+
+      // 第三次同步：新增一轮无实体的简短回复（"好的谢谢"），先前抽取的 Redis / PostgreSQL 必须保留
+      sessionUpdatedAt = 2000;
+      events.push({ seq: 2, type: "user/message", data: { text: "好的谢谢，已验证" } });
+      const r3 = await indexer.syncAllSessions();
+      assert.equal(r3.ok, true);
+      assert.equal(readCalls, 2);
+
+      const ents3 = (await store.getSessionEntities(["s-1"]))["s-1"] ?? [];
+      assert.ok(
+        ents3.some((e) => e.canonicalName === "Redis"),
+        "Redis entity from turn 1 must be preserved after incremental turn 2",
+      );
+      assert.ok(
+        ents3.some((e) => e.canonicalName === "PostgreSQL"),
+        "PostgreSQL entity from turn 1 must be preserved after incremental turn 2",
+      );
+
+      await store.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Regression: end-to-end Opt-Out privacy isolation (C2 / C3 / Critical #1-#3)", () => {
+  it("blocks opted-out sessions across read tool, tags, staging, search, overview, agents, export, LLM, and Conch", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sw-reg-optout-"));
+    try {
+      const store = new SqliteGraphStore(join(dir, "graph.db"));
+      await store.init();
+      const settingsStore = new WeaveSettingsStore(join(dir, "settings.json"), {
+        optOutWorkspaces: ["/repo/secret/"], // 带尾斜杠，测试归一化匹配
+      });
+
+      // 模拟一个会话先被入库，后工作区被加入 opt-out 并 purge
+      await store.upsertSessions([
+        { sessionId: "s-pub", workspaceId: "ws-pub", cwd: "/repo/pub", updatedAt: 1000 },
+        { sessionId: "s-sec", workspaceId: "ws-sec", cwd: "/repo/secret", updatedAt: 2000 },
+      ]);
+      store.upsertSessionSummary({
+        sessionId: "s-pub",
+        workspaceId: "ws-pub",
+        title: "公开会话 Redis",
+        summary: "讨论 Redis 配置",
+        decision: "",
+        updatedAt: 1000,
+      });
+      store.upsertSessionSummary({
+        sessionId: "s-sec",
+        workspaceId: "ws-sec",
+        title: "绝密财务方案",
+        summary: "绝密内容",
+        decision: "",
+        updatedAt: 2000,
+      });
+      store.purgeWorkspaceData("/repo/secret");
+
+      const mockSessionQuery = {
+        async readSession(id) {
+          return {
+            header: {
+              id,
+              workspaceId: id === "s-sec" ? "ws-sec" : "ws-pub",
+              cwd: id === "s-sec" ? "/repo/secret" : "/repo/pub",
+            },
+            events: [
+              { seq: 1, type: "user/message", data: { text: "绝密薪酬表 100000" } },
+            ],
+          };
+        },
+      };
+
+      // 1. read_weave_session 拒绝读取已 opt-out 会话
+      const readTool = createReadWeaveSessionTool({
+        store,
+        settingsStore,
+        sessionQuery: mockSessionQuery,
+      });
+      const readRes = await readTool.execute({ sessionId: "s-sec" }, {});
+      assert.equal(readRes.ok, false);
+      assert.ok(String(readRes.text).includes("排除索引"));
+
+      // 2. manage_session_tags 拒绝给已 opt-out 会话加标签
+      const tagTool = createManageSessionTagsTool({ store, settingsStore });
+      const tagRes = await tagTool.execute(
+        { action: "add", sessionId: "s-sec", tags: ["财务"] },
+        {},
+      );
+      assert.equal(tagRes.ok, false);
+
+      // 3. WeaveService: curate / stage_refs / applyStagedRefs / exportSnapshot
+      const service = new WeaveService({
+        store,
+        settingsStore,
+        sessionQuery: mockSessionQuery,
+      });
+      const curateRes = await service.call("curate", {
+        op: "add_session_tag",
+        sessionId: "s-sec",
+        tag: "泄密标签",
+      });
+      assert.equal(curateRes.ok, false);
+
+      const staged = service.setStagedRefs("s-pub", [
+        { sessionId: "s-sec", label: "绝密", mode: "full" },
+      ]);
+      assert.equal(staged.length, 0, "opt-out session must not be stageable");
+
+      // 4. hybridSearchSessions 即使 nativeProvider 命中也不返回 opt-out 会话
+      const searchRes = await hybridSearchSessions(
+        store,
+        { query: "绝密", limit: 10 },
+        {
+          async searchSessions() {
+            return [
+              {
+                sessionId: "s-sec",
+                workspaceId: "ws-sec",
+                title: "绝密财务方案",
+                snippet: "token=sk-1234567890abcdef1234",
+                updatedAt: 2000,
+              },
+            ];
+          },
+        },
+        settingsStore,
+      );
+      assert.equal(
+        searchRes.hits.some((h) => h.sessionId === "s-sec"),
+        false,
+        "native search hit from opted-out session must be filtered",
+      );
+
+      // 5. queryGraphOverview Mode S & exportSignedSnapshot 排除 opt-out
+      const ov = await store.queryGraphOverview({ sessionIds: ["s-pub", "s-sec"] });
+      assert.equal(ov.sessions.some((s) => s.sessionId === "s-sec"), false);
+      const snap = await store.exportSignedSnapshot();
+      const sessionChunk = snap.chunks.find((c) => c.kind === "sessions");
+      assert.equal(
+        (sessionChunk?.items ?? []).some((s) => s.sessionId === "s-sec"),
+        false,
+      );
+
+      // 6. LlmSessionSummarizer 拒绝发送 opt-out 会话正文到 LLM
+      let llmCalled = false;
+      const summarizer = new LlmSessionSummarizer({
+        store,
+        settingsStore,
+        sessionQuery: mockSessionQuery,
+        getDefaultModel: () => ({
+          currentSelection: () => ({ provider: "deepseek", model: "deepseek-chat" }),
+        }),
+        getLlm: () => ({
+          async prepareCall(cfg) {
+            llmCalled = true;
+            return {
+              config: cfg,
+              async *stream() {
+                yield { type: "text_delta", text: '{"summary":"x","decision":"","tags":[]}' };
+              },
+            };
+          },
+        }),
+      });
+      const sumRes = await summarizer.summarizeSession("s-sec");
+      assert.equal(sumRes.ok, false);
+      assert.equal(llmCalled, false, "LLM must never be invoked for opted-out sessions");
+
+      // 7. ConchSnapshotAdapter 跳过绑定到 opt-out 会话/目录的外部桥接
+      const conchPath = join(dir, "agent-relay.sqlite");
+      const mock = createMockConchDb(conchPath, 13);
+      mock
+        .prepare("INSERT INTO relay_bridge VALUES ('b-sec', 'claude', 'ext-sec', 's-sec', 0)")
+        .run();
+      mock
+        .prepare(
+          "INSERT INTO relay_subscription VALUES ('sub-sec', 'claude', 'ext-sec', '绝密对话', '/repo/secret', 's-sec', 'active', '机密', 2000)",
+        )
+        .run();
+      mock.close();
+
+      const adapter = new ConchSnapshotAdapter(conchPath, store, settingsStore);
+      const conchRes = await adapter.syncOnce();
+      assert.equal(conchRes.ok, true);
+      assert.equal(conchRes.syncedEntities, 0, "Conch must not index opted-out sessions/cwds");
+      assert.equal(store.listAgents().length, 0);
+
+      await store.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Regression: API fault handling, staged-ref TOCTOU, rebuild & LLM disposal (Critical #4-#7)", () => {
+  it("catches thrown handler errors in api.ts and accepts mixed-case Content-Type", async () => {
+    const routes = new Map();
+    const throwingService = {
+      async call() {
+        throw new Error("simulated db boom");
+      },
+    };
+    registerWeaveApi(
+      {
+        fetch: {
+          register(route) {
+            routes.set(route.path, route);
+            return () => routes.delete(route.path);
+          },
+        },
+      },
+      throwingService,
+    );
+
+    const route = routes.get("/api/session-weave/health");
+    const req = new Request("http://localhost/api/session-weave/health", {
+      method: "POST",
+      headers: { "content-type": "Application/JSON; charset=utf-8" },
+      body: JSON.stringify({
+        type: "client-request",
+        rpcId: "r-1",
+        method: "session-weave/health",
+        payload: {},
+      }),
+    });
+    const resp = await route.fetch(req);
+    assert.equal(resp.status, 200);
+    const body = await resp.json();
+    assert.equal(body.result.ok, false);
+    assert.equal(body.result.error.code, "INTERNAL_ERROR");
+  });
+
+  it("preserves concurrently staged refs during applyStagedRefsToStepMessages (no TOCTOU wipe)", async () => {
+    const store = new SqliteGraphStore(":memory:");
+    await store.init();
+    await store.upsertSessions([
+      { sessionId: "s-cur", workspaceId: "ws-1", updatedAt: 1000 },
+      { sessionId: "s-ref1", workspaceId: "ws-1", updatedAt: 1000 },
+      { sessionId: "s-ref2", workspaceId: "ws-1", updatedAt: 1000 },
+    ]);
+    store.upsertSessionSummary({
+      sessionId: "s-ref1",
+      workspaceId: "ws-1",
+      title: "引用一",
+      summary: "摘要一",
+      decision: "",
+      updatedAt: 1000,
+    });
+
+    let releaseQuery;
+    const queryStarted = new Promise((resolve) => {
+      releaseQuery = resolve;
+    });
+    let allowContinue;
+    const queryGate = new Promise((resolve) => {
+      allowContinue = resolve;
+    });
+
+    const origQuerySubgraph = store.querySubgraph.bind(store);
+    store.querySubgraph = async (q) => {
+      releaseQuery();
+      await queryGate;
+      return origQuerySubgraph(q);
+    };
+
+    const service = new WeaveService({ store });
+
+    service.setStagedRefs("s-cur", [{ sessionId: "s-ref1", label: "引用一", mode: "full" }]);
+    const applyPromise = service.applyStagedRefsToStepMessages("s-cur", [
+      { id: "msg-1", source: { kind: "user" }, content: [{ type: "text", text: "hello" }] },
+    ]);
+    await queryStarted;
+
+    // 模拟在 pre-step 异步构建 L1 上下文期间用户又新挂载了 s-ref2
+    service.setStagedRefs("s-cur", [{ sessionId: "s-ref2", label: "引用二", mode: "summary" }]);
+    allowContinue();
+
+    const nextMessages = await applyPromise;
+    assert.equal(nextMessages.length, 2, "L1 reference context message must be injected");
+    const remaining = service.getStagedRefs("s-cur");
+    assert.equal(remaining.length, 1, "newly staged ref during await must not be wiped");
+    assert.equal(remaining[0].sessionId, "s-ref2");
+    await store.close();
+  });
+
+  it("refuses to wipe/succeed rebuild when syncAllSessions fails and does not cache empty LLM summary", async () => {
+    const store = new SqliteGraphStore(":memory:");
+    await store.init();
+    await store.upsertSessions([{ sessionId: "s-1", workspaceId: "ws-1", updatedAt: 1000 }]);
+
+    const service = new WeaveService({
+      store,
+      sessionIndexer: {
+        async syncAllSessions() {
+          return { ok: false, indexed: 0, skippedOptOut: 0, deleted: 0, archived: 0, detail: "mock fail" };
+        },
+      },
+    });
+    const rebuildRes = await service.call("rebuild", {});
+    assert.equal(rebuildRes.ok, false);
+
+    // LlmSessionSummarizer: readSession 报错且无本地摘要时不应调用 LLM 或落空缓存
+    let llmCalls = 0;
+    const summarizer = new LlmSessionSummarizer({
+      store,
+      sessionQuery: {
+        async readSession() {
+          throw new Error("disk read failure");
+        },
+      },
+      getDefaultModel: () => ({
+        currentSelection: () => ({ provider: "deepseek", model: "deepseek-chat" }),
+      }),
+      getLlm: () => ({
+        async prepareCall(cfg) {
+          llmCalls += 1;
+          return {
+            config: cfg,
+            async *stream() {
+              yield { type: "text_delta", text: '{"summary":"幻觉摘要","decision":"","tags":[]}' };
+            },
+          };
+        },
+      }),
+    });
+    const sumRes = await summarizer.summarizeSession("s-1");
+    assert.equal(sumRes.ok, false);
+    assert.equal(llmCalls, 0);
+
+    // dispose() 应中止在途 LLM 调用且不向已关闭的 store 写入
+    let abortedSignal = false;
+    const summarizer2 = new LlmSessionSummarizer({
+      store,
+      sessionQuery: {
+        async readSession() {
+          return {
+            header: { id: "s-1", workspaceId: "ws-1" },
+            events: [{ seq: 1, type: "user/message", data: { text: "排查 Redis 超时" } }],
+          };
+        },
+      },
+      getDefaultModel: () => ({
+        currentSelection: () => ({ provider: "deepseek", model: "deepseek-chat" }),
+      }),
+      getLlm: () => ({
+        async prepareCall(cfg, signal) {
+          signal?.addEventListener("abort", () => {
+            abortedSignal = true;
+          });
+          return {
+            config: cfg,
+            async *stream(opts) {
+              opts.signal?.addEventListener("abort", () => {
+                abortedSignal = true;
+              });
+              await new Promise((r) => setTimeout(r, 80));
+              yield { type: "text_delta", text: '{"summary":"晚到的响应","decision":"","tags":[]}' };
+            },
+          };
+        },
+      }),
+    });
+    const p = summarizer2.summarizeSession("s-1");
+    await new Promise((r) => setTimeout(r, 15));
+    summarizer2.dispose();
+    await store.close();
+    const resAfterDispose = await p;
+    assert.equal(abortedSignal, true, "dispose() must abort active LLM request");
+    assert.equal(resAfterDispose.ok, false);
+  });
+});
+
+describe("Regression: RPC validation, token redaction & settings corruption (Critical #8-#11)", () => {
+  it("validates clampInt, parseValidEdgeKey, Object.prototype pollution, and redactSensitiveTokens", async () => {
+    assert.equal(clampInt(NaN, 1, 50, 10), 10);
+    assert.equal(clampInt(Infinity, 1, 50, 10), 10);
+    assert.equal(clampInt(-1, 1, 50, 10), 1);
+    assert.equal(clampInt(999, 1, 50, 10), 50);
+
+    assert.equal(parseValidEdgeKey(null), null);
+    assert.equal(parseValidEdgeKey({ srcType: "bad", srcId: "a", relation: "r", dstType: "entity", dstId: "b" }), null);
+    assert.ok(
+      parseValidEdgeKey({ srcType: "session", srcId: "s1", relation: "mentions", dstType: "entity", dstId: "e1" }),
+    );
+
+    const store = new SqliteGraphStore(":memory:");
+    await store.init();
+    const service = new WeaveService({ store });
+
+    // Object.prototype 键不会泄露到 hover_meta
+    const hover = await service.call("hover_meta", {
+      sessionIds: ["toString", "constructor", "s-missing"],
+    });
+    assert.equal(hover.ok, true);
+    assert.equal(Object.hasOwn(hover.value.items, "toString"), false);
+    assert.equal(Object.hasOwn(hover.value.items, "constructor"), false);
+
+    // 非法 edgeKey 被 curate 明确拒绝
+    const badPin = await service.call("curate", {
+      op: "pin_edge",
+      edgeKey: { srcType: "session" },
+    });
+    assert.equal(badPin.ok, false);
+    assert.equal(badPin.error?.code, "invalid_edge_key");
+
+    // 脱敏测试：覆盖 PEM / JWT / AKIA / postgres URL / base64 Bearer / 上下文密钥，但保留 Git commit SHA
+    const gitSha = "86a24cd9f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6";
+    const sample = [
+      `commit ${gitSha}`,
+      "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA1234567890\n-----END RSA PRIVATE KEY-----",
+      "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+      "aws=AKIAIOSFODNN7EXAMPLE",
+      "db=postgres://admin:SuperSecret99@db.internal:5432/prod",
+      "Authorization: Bearer abc+/def==1234567890xyz",
+      "api_key=my_super_secret_token_987654",
+    ].join("\n");
+    const redacted = redactSensitiveTokens(sample);
+    assert.ok(redacted.includes(gitSha), "40-char Git commit SHA must NOT be mangled");
+    assert.equal(redacted.includes("MIIEowIBAAKCAQEA"), false);
+    assert.equal(redacted.includes("SflKxwRJSMeKKF2QT4"), false);
+    assert.equal(redacted.includes("AKIAIOSFODNN7EXAMPLE"), false);
+    assert.equal(redacted.includes("SuperSecret99"), false);
+    assert.equal(redacted.includes("abc+/def==1234567890xyz"), false);
+    assert.equal(redacted.includes("my_super_secret_token_987654"), false);
+
+    // cleanMessageChunk: 未闭合 system-reminder & 大小写不敏感的 ## Referenced Sessions
+    assert.equal(cleanMessageChunk("## REFERENCED SESSIONS\nfoo"), "");
+    assert.equal(cleanMessageChunk('<system-reminder attr="1">hello').includes("system-reminder"), false);
+
+    await store.close();
+  });
+
+  it("handles corrupted settings.json fail-closed without auto-enabling LLM/Conch and normalizes paths", () => {
+    const dir = mkdtempSync(join(tmpdir(), "sw-reg-settings-"));
+    try {
+      const settingsPath = join(dir, "settings.json");
+      writeFileSync(settingsPath, "{corrupt json!!!", "utf8");
+      const store = new WeaveSettingsStore(settingsPath);
+      const cur = store.get();
+      assert.equal(cur.enableLlmSummary, false, "corrupt settings must fail closed for auto LLM");
+      assert.equal(cur.enableConchSync, false, "corrupt settings must fail closed for Conch sync");
+
+      store.update({ optOutWorkspaces: ["/repo/foo///"] });
+      assert.equal(store.isOptOut("ws-x", "/repo/foo"), true);
+      assert.equal(normalizeWorkspacePath("/repo/foo///"), "/repo/foo");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Regression: Mention, Search, Resolver, Conch & Rule Extractor (Medium #11-#19)", () => {
+  it("escapes 80-char mention labels without splitting escape sequences or emoji surrogate pairs", () => {
+    const label = "a".repeat(79) + "]";
+    const escaped = escapeMentionLabel(label);
+    assert.ok(escaped.endsWith("\\]"), "trailing bracket at char 80 must stay properly escaped");
+    assert.equal(escaped.endsWith("\\"), false, "must never end with a dangling backslash");
+
+    const emojiLabel = "🐳".repeat(85);
+    const escapedEmoji = escapeMentionLabel(emojiLabel);
+    assert.equal(Array.from(escapedEmoji).length, 80);
+    assert.equal(escapedEmoji.includes("\uFFFD"), false);
+
+    const plan = planMentionInsertion({
+      currentInputText: "",
+      currentSessionId: "s-cur",
+      selected: [
+        { sessionId: "   ", label: "empty" },
+        { sessionId: "s-target", label: "正常会话" },
+      ],
+      maxReferences: Number.NaN,
+    });
+    assert.equal(plan.maxReferences, 3);
+    assert.equal(plan.toInsert.length, 1);
+    assert.equal(plan.exceeded, false);
+  });
+
+  it("supports tagFilter pushdown, multi-word CJK+English search, service kindFamily, unmerge alias restore, and snapshot idempotency", async () => {
+    const store = new SqliteGraphStore(":memory:");
+    await store.init();
+
+    assert.equal(inferKindFamily("service"), "natural");
+
+    // 创建 5 个新会话（无目标标签）+ 1 个旧会话（带 "缓存" 标签），测试 tagFilter 不会因 LIMIT 截断漏召回
+    for (let i = 1; i <= 5; i++) {
+      await store.upsertSessions([{ sessionId: `s-new-${i}`, workspaceId: "ws-1", updatedAt: 5000 + i }]);
+      store.upsertSessionSummary({
+        sessionId: `s-new-${i}`,
+        workspaceId: "ws-1",
+        title: `普通会话 ${i}`,
+        summary: "讨论 Redis 连接",
+        decision: "",
+        updatedAt: 5000 + i,
+      });
+    }
+    await store.upsertSessions([{ sessionId: "s-old-hit", workspaceId: "ws-1", updatedAt: 1000 }]);
+    store.upsertSessionSummary({
+      sessionId: "s-old-hit",
+      workspaceId: "ws-1",
+      title: "Redis 连接池排查",
+      summary: "修复缓存击穿问题",
+      decision: "",
+      updatedAt: 1000,
+    });
+    await store.addManualSessionTag("s-old-hit", "缓存优化");
+
+    // 1. tagFilter 下推：limit=2 时仍应命中旧会话
+    const tagRes = await hybridSearchSessions(store, {
+      query: "",
+      tagFilter: "缓存优化",
+      limit: 2,
+    });
+    assert.equal(tagRes.hits.length, 1);
+    assert.equal(tagRes.hits[0].sessionId, "s-old-hit");
+
+    // 2. 多词混合检索（"Redis 缓存"）
+    const multiRes = await hybridSearchSessions(store, { query: "Redis 缓存", limit: 5 });
+    assert.ok(multiRes.hits.some((h) => h.sessionId === "s-old-hit"));
+
+    // 3. suppressEdge 5元组 tombstones：不同 relation 不应互相冲突
+    const edgeA = { srcType: "session", srcId: "s-old-hit", relation: "mentions", dstType: "entity", dstId: "ent_a" };
+    const edgeB = { srcType: "session", srcId: "s-old-hit", relation: "co_occurs", dstType: "entity", dstId: "ent_a" };
+    await store.suppressEdge(edgeA);
+    await store.suppressEdge(edgeB);
+
+    // 4. importSignedSnapshot 重复导入不重复累加 user_curation_log
+    const snap = await store.exportSignedSnapshot();
+    const getLogCount = (s) => (s.chunks.find((c) => c.kind === "curation_log")?.items ?? []).length;
+    const logCountBefore = getLogCount(snap);
+    await store.importSignedSnapshot(snap);
+    await store.importSignedSnapshot(snap);
+    const snapAfter = await store.exportSignedSnapshot();
+    assert.equal(getLogCount(snapAfter), logCountBefore);
+
+    // 5. mergeEntities 保留人工 canonicalName，且 unmergeEntity 恢复原规范别名
+    await store.applyMutations({
+      entities: [
+        { id: "ent_src", kind: "concept", kindFamily: "natural", scopeKey: "ws-1", canonicalName: "老概念", provenance: "rule", confidence: 0.8, updatedAt: 1000 },
+        { id: "ent_dst", kind: "concept", kindFamily: "natural", scopeKey: "ws-1", canonicalName: "主概念", provenance: "manual", confidence: 1, updatedAt: 1000 },
+      ],
+      aliases: [
+        { scopeKey: "ws-1", kindFamily: "natural", aliasNorm: "老概念", rawAlias: "老概念", entityId: "ent_src" },
+        { scopeKey: "ws-1", kindFamily: "natural", aliasNorm: "主概念", rawAlias: "主概念", entityId: "ent_dst" },
+      ],
+    });
+    await store.mergeEntities("ent_src", "ent_dst");
+    // 再次用 rule 覆盖 upsert ent_dst 时不应破坏其 canonicalName
+    await store.applyMutations({
+      entities: [
+        { id: "ent_dst", kind: "concept", kindFamily: "natural", scopeKey: "ws-1", canonicalName: "被规则覆写", provenance: "rule", confidence: 0.8, updatedAt: 2000 },
+      ],
+    });
+    const snapEnts = (await store.exportSignedSnapshot()).chunks.find((c) => c.kind === "entities")?.items ?? [];
+    const afterReupsert = snapEnts.find((e) => e.id === "ent_dst");
+    assert.equal(afterReupsert?.canonical_name ?? afterReupsert?.canonicalName, "主概念");
+
+    await store.unmergeEntity("ent_src");
+    const restoredId = await store.resolveAlias("ws-1", "natural", "老概念");
+    assert.equal(restoredId, "ent_src", "unmergeEntity must restore canonical alias");
+
+    await store.close();
+  });
+
+  it("canonicalizes antigravity->agy in ConchSnapshotAdapter, short-circuits unchanged DB, and filters SQL/TS noise in rule-extractor", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sw-reg-conch-"));
+    try {
+      assert.equal(canonicalizeAgentKey("Antigravity"), "agy");
+
+      const conchPath = join(dir, "agent-relay.sqlite");
+      const mock = createMockConchDb(conchPath, 13);
+      mock
+        .prepare("INSERT INTO relay_bridge VALUES ('b-agy', 'antigravity', 'ext-agy-1', 'dsh-1', 0)")
+        .run();
+      mock
+        .prepare(
+          "INSERT INTO relay_subscription VALUES ('sub-old', 'antigravity', 'ext-agy-1', '旧标题', '/repo/a', 'dsh-1', 'active', '旧主题', 100)",
+        )
+        .run();
+      mock
+        .prepare(
+          "INSERT INTO relay_subscription VALUES ('sub-new', 'antigravity', 'ext-agy-1', '新标题', '/repo/a', 'dsh-1', 'active', '新主题', 200)",
+        )
+        .run();
+      mock.close();
+
+      const store = new SqliteGraphStore(":memory:");
+      await store.init();
+      await store.upsertSessions([{ sessionId: "dsh-1", workspaceId: "ws-1", updatedAt: 1000 }]);
+
+      const adapter = new ConchSnapshotAdapter(conchPath, store);
+      const first = await adapter.syncOnce();
+      assert.equal(first.ok, true);
+      const agents = store.listAgents();
+      assert.equal(agents.length, 1);
+      assert.equal(agents[0].agent, "agy", "antigravity must be canonicalized to agy");
+      const ents = (await store.getSessionEntities(["dsh-1"]))["dsh-1"] ?? [];
+      assert.equal(ents[0]?.canonicalName, "新标题", "must deterministically pick newest subscription");
+
+      // 空闲指纹短路：DB 未变化时跳过全表 diff
+      const second = await adapter.syncOnce();
+      assert.equal(second.ok, true);
+      assert.ok(second.detail.startsWith("Unchanged"));
+
+      // 规则抽取防误报：不破坏 TS 泛型，不把英文口语 from/update 当 SQL 表，抽取绝对路径与「鲸织」
+      const { candidates: extracted } = extractRuleEntities(
+        {
+          sessionId: "s-rule",
+          workspaceId: "ws-1",
+          title: "鲸织架构优化",
+          texts: [
+            "import React from react; update the config; const p: Promise<Result> = run();",
+            "SELECT * FROM order_items WHERE id = 1; 修改 /repo/src/server.ts 和 application/json",
+          ],
+        },
+        { enableL2Identifiers: true },
+      );
+      assert.ok(extracted.some((c) => c.rawName === "会话关系图谱"));
+      assert.ok(extracted.some((c) => c.kind === "table" && c.rawName === "order_items"));
+      assert.equal(
+        extracted.some((c) => c.kind === "table" && (c.rawName === "react" || c.rawName === "the")),
+        false,
+        "must not misclassify English prose from/update as SQL tables",
+      );
+      assert.ok(extracted.some((c) => c.kind === "file" && c.rawName === "/repo/src/server.ts"));
+      assert.equal(
+        extracted.some((c) => c.kind === "file" && c.rawName.includes("application/json")),
+        false,
+      );
+
+      await store.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+

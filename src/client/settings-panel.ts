@@ -1,51 +1,14 @@
 import * as React from "react";
+import type {
+  HealthPayloadDto,
+  SettingsPayloadDto,
+  WorkspaceViewDto,
+} from "../shared/rpc-protocol.js";
 import { callWeaveRpc, type DshRpcClient } from "./rpc.js";
 
-interface HealthPayload {
-  store: { ok: boolean; latencyMs: number; detail?: string };
-  stats: {
-    sessions: number;
-    activeSessions: number;
-    archivedSessions: number;
-    entities: number;
-    externalSessions: number;
-    edges: number;
-    pinnedEdges: number;
-    suppressedEdges: number;
-    curationOps: number;
-  };
-  backend: { backendId: string; displayName: string; isCustomProvider: boolean };
-  conch: { schemaOk: boolean; detail: string; lastSyncedAt: number } | null;
-  llm?: {
-    available: boolean;
-    model?: string;
-    cachedSummaries: number;
-    eligibleSessions?: number;
-    pendingIdleCount?: number;
-  };
-}
-
-interface SettingsPayload {
-  enableConchSync: boolean;
-  enableL2Identifiers: boolean;
-  enableLlmSummary: boolean;
-  llmSummaryTurns: number;
-  llmIdleDelaySec: number;
-  llmSweepIntervalMin: number;
-  showSidebarTags: boolean;
-  showHoverSummary: boolean;
-  customKeywords: string[];
-  optOutWorkspaces: string[];
-  defaultMaxHops: 1 | 2;
-  maxReferencesOverride: number | null;
-}
-
-interface WorkspaceRow {
-  workspaceId: string;
-  displayName?: string;
-  sessionCount: number;
-  optOut: boolean;
-}
+type HealthPayload = HealthPayloadDto;
+type SettingsPayload = SettingsPayloadDto;
+type WorkspaceRow = WorkspaceViewDto;
 
 type PendingAction = null | "save" | "rebuild" | "summarize" | "export";
 

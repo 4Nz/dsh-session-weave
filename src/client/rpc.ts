@@ -1,3 +1,9 @@
+import type {
+  HoverMetaItemDto,
+  StagedSessionRefDto,
+  WeaveRpcResult,
+} from "../shared/rpc-protocol.js";
+
 /**
  * DSH 真实客户端 RPC 契约（参照 @nz_in_dva/dsh-conch 实测验证）：
  * `ctx.connection.rpc.call("/api", "session-weave/<endpoint>", payload)`
@@ -6,22 +12,8 @@ export interface DshRpcClient {
   call?(channel: string, method: string, payload: unknown): Promise<unknown>;
 }
 
-export interface HoverMetaItem {
-  summary: string;
-  decision?: string;
-  summarySource?: "llm" | "rule";
-  tags: string[];
-  tagItems?: Array<{ name: string; kind: string }>;
-  agents?: string[];
-  agentKeys?: Array<{ agent: string; displayName: string }>;
-  file?: string;
-}
-
-export interface WeaveRpcResult<T> {
-  ok: boolean;
-  value?: T;
-  error?: { code: string; message: string };
-}
+export type HoverMetaItem = HoverMetaItemDto;
+export type { WeaveRpcResult };
 
 export interface InputActionsLike {
   captureInsertion?(): unknown;
@@ -30,12 +22,7 @@ export interface InputActionsLike {
   setDraft?(text: string): void;
 }
 
-export interface StagedSessionRef {
-  sessionId: string;
-  label: string;
-  workspaceName?: string;
-  mode?: "summary" | "full";
-}
+export type StagedSessionRef = StagedSessionRefDto;
 
 export interface ComposerRefsStore {
   subscribe(fn: () => void): () => void;
@@ -54,9 +41,16 @@ function refStorageKey(sessionId: string): string {
 
 export function createComposerRefsStore(rpc: DshRpcClient | undefined): ComposerRefsStore {
   const bySession = new Map<string, StagedSessionRef[]>();
+  const editGen = new Map<string, number>();
   const hydrated = new Set<string>();
   const listeners = new Set<() => void>();
   let version = 0;
+
+  const bumpGen = (sessionId: string): number => {
+    const next = (editGen.get(sessionId) ?? 0) + 1;
+    editGen.set(sessionId, next);
+    return next;
+  };
 
   const emit = () => {
     version++;
@@ -89,11 +83,34 @@ export function createComposerRefsStore(rpc: DshRpcClient | undefined): Composer
     return [];
   };
 
-  const syncHost = (sessionId: string, refs: StagedSessionRef[]) => {
+  const syncHost = (
+    sessionId: string,
+    refs: StagedSessionRef[],
+    prevRefs: StagedSessionRef[],
+    expectedGen: number,
+  ) => {
     void callWeaveRpc<{ refs?: StagedSessionRef[] }>(rpc, "curate", {
       op: "stage_refs",
       targetSessionId: sessionId,
       refs,
+    }).then((res) => {
+      if (editGen.get(sessionId) !== expectedGen) return;
+      if (res.ok && Array.isArray(res.value?.refs)) {
+        // 以宿主校验后的真实列表为准（例如自动过滤了 opt-out 会话）
+        const serverRefs = res.value.refs;
+        if (serverRefs.length === 0) bySession.delete(sessionId);
+        else bySession.set(sessionId, serverRefs);
+        persistLocal(sessionId, serverRefs);
+        emit();
+        return;
+      }
+      if (!res.ok) {
+        // 宿主同步失败时回滚本地乐观状态，避免用户以为已挂引用但实际发送时丢失上下文
+        if (prevRefs.length === 0) bySession.delete(sessionId);
+        else bySession.set(sessionId, prevRefs);
+        persistLocal(sessionId, prevRefs);
+        emit();
+      }
     });
   };
 
@@ -112,10 +129,12 @@ export function createComposerRefsStore(rpc: DshRpcClient | undefined): Composer
     hydrate(sessionId) {
       if (!sessionId || hydrated.has(sessionId)) return;
       hydrated.add(sessionId);
+      const startGen = editGen.get(sessionId) ?? 0;
       const local = readLocal(sessionId);
       if (local.length > 0 && !(bySession.get(sessionId)?.length)) {
+        const g = bumpGen(sessionId);
         bySession.set(sessionId, local);
-        syncHost(sessionId, local);
+        syncHost(sessionId, local, [], g);
         emit();
         return;
       }
@@ -123,6 +142,8 @@ export function createComposerRefsStore(rpc: DshRpcClient | undefined): Composer
         op: "get_staged_refs",
         targetSessionId: sessionId,
       }).then((res) => {
+        // 防止慢返回的 hydrate 覆盖用户在加载期间已做的新编辑
+        if ((editGen.get(sessionId) ?? 0) !== startGen) return;
         if (res.ok && Array.isArray(res.value?.refs) && res.value.refs.length > 0) {
           bySession.set(sessionId, res.value.refs);
           persistLocal(sessionId, res.value.refs);
@@ -146,9 +167,10 @@ export function createComposerRefsStore(rpc: DshRpcClient | undefined): Composer
           mode: r.mode === "full" ? "full" : "summary",
         });
       }
+      const g = bumpGen(sessionId);
       bySession.set(sessionId, merged);
       persistLocal(sessionId, merged);
-      syncHost(sessionId, merged);
+      syncHost(sessionId, merged, cur, g);
       emit();
       return merged;
     },
@@ -162,9 +184,10 @@ export function createComposerRefsStore(rpc: DshRpcClient | undefined): Composer
         return { ...r, mode: (r.mode === "full" ? "summary" : "full") as "summary" | "full" };
       });
       if (!changed) return;
+      const g = bumpGen(sessionId);
       bySession.set(sessionId, next);
       persistLocal(sessionId, next);
-      syncHost(sessionId, next);
+      syncHost(sessionId, next, cur, g);
       emit();
     },
     remove(sessionId, refSessionId) {
@@ -172,14 +195,16 @@ export function createComposerRefsStore(rpc: DshRpcClient | undefined): Composer
       const cur = bySession.get(sessionId) ?? [];
       const next = cur.filter((r) => r.sessionId !== refSessionId);
       if (next.length === cur.length) return;
+      const g = bumpGen(sessionId);
       if (next.length === 0) bySession.delete(sessionId);
       else bySession.set(sessionId, next);
       persistLocal(sessionId, next);
-      syncHost(sessionId, next);
+      syncHost(sessionId, next, cur, g);
       emit();
     },
     clearLocal(sessionId) {
       if (!sessionId || !bySession.has(sessionId)) return;
+      bumpGen(sessionId);
       bySession.delete(sessionId);
       persistLocal(sessionId, []);
       emit();
@@ -250,21 +275,31 @@ export async function callWeaveRpc<T>(
   }
 
   const rpcId = `sw_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-  const resp = await fetch(`/api/${method}`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      type: "client-request",
-      rpcId,
-      method,
-      payload,
-    }),
-  });
-  if (!resp.ok) {
-    return { ok: false, error: { code: `http_${resp.status}`, message: resp.statusText } };
+  try {
+    const resp = await fetch(`/api/${method}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        type: "client-request",
+        rpcId,
+        method,
+        payload,
+      }),
+    });
+    if (!resp.ok) {
+      return { ok: false, error: { code: `http_${resp.status}`, message: resp.statusText } };
+    }
+    const env = (await resp.json()) as { result?: WeaveRpcResult<T> };
+    return env.result ?? { ok: false, error: { code: "empty_response", message: "Empty RPC response" } };
+  } catch (error) {
+    return {
+      ok: false,
+      error: {
+        code: "network_error",
+        message: error instanceof Error ? error.message : String(error),
+      },
+    };
   }
-  const env = (await resp.json()) as { result?: WeaveRpcResult<T> };
-  return env.result ?? { ok: false, error: { code: "empty_response", message: "Empty RPC response" } };
 }
 
 /**
@@ -283,6 +318,20 @@ export function createHoverMetaCache(rpc: DshRpcClient | undefined) {
   let flushScheduled = false;
   let version = 0;
   let globalEpoch = 0;
+
+  const MAX_CACHE_ENTRIES = 500;
+  const setCacheEntry = (sid: string, value: HoverMetaItem | null, now: number) => {
+    cache.delete(sid);
+    cache.set(sid, value);
+    fetchedAt.set(sid, now);
+    while (cache.size > MAX_CACHE_ENTRIES) {
+      const oldest = cache.keys().next().value;
+      if (!oldest) break;
+      cache.delete(oldest);
+      fetchedAt.delete(oldest);
+      itemGen.delete(oldest);
+    }
+  };
 
   const notify = () => {
     version++;
@@ -332,8 +381,7 @@ export function createHoverMetaCache(rpc: DshRpcClient | undefined) {
             // 若在请求在途期间发生过全量/单条失效，则丢弃过期响应，交由 refetchAfter 拉取最新值
             if (globalEpoch !== batchEpoch) continue;
             if ((itemGen.get(sid) ?? 0) !== batchGens.get(sid)) continue;
-            cache.set(sid, items[sid] ?? null);
-            fetchedAt.set(sid, now);
+            setCacheEntry(sid, items[sid] ?? null, now);
             changed = true;
           }
           if (changed) notify();
@@ -343,8 +391,8 @@ export function createHoverMetaCache(rpc: DshRpcClient | undefined) {
           for (const sid of batch) {
             if (globalEpoch !== batchEpoch) continue;
             if ((itemGen.get(sid) ?? 0) !== batchGens.get(sid)) continue;
-            if (!cache.has(sid)) cache.set(sid, null);
-            fetchedAt.set(sid, now);
+            if (!cache.has(sid)) setCacheEntry(sid, null, now);
+            else fetchedAt.set(sid, now);
           }
         })
         .finally(() => {

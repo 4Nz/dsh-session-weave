@@ -1,9 +1,17 @@
 import type { EntityRecord, GraphEdge, SessionOrigin } from "../store/graph-store.js";
 import type { SqliteGraphStore } from "../store/sqlite-store.js";
 import type { WeaveSettingsStore } from "../services/settings-store.js";
+import {
+  canonicalizeAgentKey,
+  extractSessionEventMessage,
+  redactSensitiveTokens,
+} from "../shared/event-text.js";
+import { formalAgentDisplayName } from "./conch-adapter.js";
 import { deterministicEntityId, normalizeAlias } from "./entity-resolver.js";
 import { extractRuleEntities } from "./rule-extractor.js";
 import { EntityResolver } from "./entity-resolver.js";
+
+export { redactSensitiveTokens };
 
 export interface DshSessionHeaderLike {
   id: string;
@@ -104,7 +112,7 @@ export function isEphemeralWorkspacePath(wsPath: string): boolean {
   return false;
 }
 
-function isInternalBackgroundSession(
+export function isInternalBackgroundSession(
   sessionId: string,
   title: string,
   workspaceId = "",
@@ -115,76 +123,6 @@ function isInternalBackgroundSession(
   return false;
 }
 
-export function redactSensitiveTokens(text: string): string {
-  return text
-    .replace(/\b(?:sk|pk|ghp|gho|xoxb|xoxp)-[A-Za-z0-9_-]{16,}\b/g, "[已脱敏密钥]")
-    .replace(/\bBearer\s+[A-Za-z0-9._-]{16,}\b/gi, "Bearer [已脱敏]")
-    .replace(/\b[0-9a-f]{24,}\b/gi, "[已脱敏凭证]");
-}
-
-function cleanUserTextChunk(raw: string): string {
-  let s = raw.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, " ").trim();
-  if (!s) return "";
-  if (s.startsWith("The user changed the approval policy")) return "";
-  if (s.startsWith("## Referenced sessions")) return "";
-  // 若为 Conch 外部通知 JSON 信封，仅提取摘要/主题文本，不把指令模板当成会话正文
-  if (s.startsWith("{") && (s.includes('"instructions"') || s.includes('"notification"'))) {
-    try {
-      const obj = JSON.parse(s) as Record<string, unknown>;
-      const parts: string[] = [];
-      for (const key of ["topic", "summary", "title", "external_session_title", "message"]) {
-        if (typeof obj[key] === "string" && obj[key].trim()) parts.push(obj[key].trim());
-      }
-      if (obj.notification && typeof obj.notification === "object") {
-        const n = obj.notification as Record<string, unknown>;
-        for (const key of ["topic", "summary", "title"]) {
-          if (typeof n[key] === "string" && n[key].trim()) parts.push(n[key].trim());
-        }
-      }
-      return redactSensitiveTokens(parts.join(" · ").trim());
-    } catch {
-      return "";
-    }
-  }
-  return redactSensitiveTokens(s);
-}
-
-function extractTextFromEventData(
-  eventType: string,
-  data: Record<string, unknown> | undefined,
-): string[] {
-  if (!data) return [];
-  // DSH 真实事件结构：user/message 直接在 data，assistant/message 嵌套在 data.message
-  const msg = (
-    eventType === "assistant/message" && data.message && typeof data.message === "object"
-      ? data.message
-      : data.message && typeof data.message === "object" && !data.content && !data.text
-        ? data.message
-        : data
-  ) as Record<string, unknown>;
-  const source = msg.source as Record<string, unknown> | undefined;
-  if (eventType === "user/message" && source && typeof source.kind === "string" && source.kind !== "user") {
-    return [];
-  }
-  const out: string[] = [];
-  if (typeof msg.text === "string" && msg.text.trim()) {
-    const clean = cleanUserTextChunk(msg.text);
-    if (clean) out.push(clean);
-  }
-  if (Array.isArray(msg.content)) {
-    for (const block of msg.content) {
-      if (block && typeof block === "object") {
-        const b = block as Record<string, unknown>;
-        if (b.type === "text" && typeof b.text === "string" && b.text.trim()) {
-          const clean = cleanUserTextChunk(b.text);
-          if (clean) out.push(clean);
-        }
-      }
-    }
-  }
-  return out;
-}
-
 interface ConchToolRelayHit {
   agent: string;
   externalSessionId: string;
@@ -192,21 +130,38 @@ interface ConchToolRelayHit {
   requestId?: string;
 }
 
+function parseArgsObject(raw: unknown): Record<string, unknown> {
+  if (raw && typeof raw === "object") return raw as Record<string, unknown>;
+  if (typeof raw === "string" && raw.trim().startsWith("{") && raw.length <= 16_384) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object") return parsed as Record<string, unknown>;
+    } catch {
+      // Ignore malformed tool JSON
+    }
+  }
+  return {};
+}
+
 function extractConchRelayFromEvent(event: DshSessionEventLike): ConchToolRelayHit | null {
   const data = event.data;
   if (!data) return null;
   const toolName = String(data.toolName ?? data.name ?? data.tool ?? "").toLowerCase();
+  const rawArgs = data.arguments ?? data.input ?? data.args ?? data;
+  const args = parseArgsObject(rawArgs);
+  const hasExplicitRelayField =
+    typeof args.external_session_id === "string" || typeof args.externalSessionId === "string";
   const isRelayTool =
     toolName.includes("relay") ||
     toolName.includes("conch") ||
     toolName.includes("notify") ||
-    event.type.includes("tool");
+    (event.type.includes("tool") && hasExplicitRelayField);
   if (!isRelayTool) return null;
 
-  const args = (data.arguments ?? data.input ?? data.args ?? data) as Record<string, unknown>;
-  const result = (data.result ?? data.output ?? {}) as Record<string, unknown>;
+  const result = parseArgsObject(data.result ?? data.output);
 
-  const agent = typeof args.agent === "string" ? args.agent.trim().toLowerCase() : "";
+  const agentRaw = typeof args.agent === "string" ? args.agent : "";
+  const agent = agentRaw ? canonicalizeAgentKey(agentRaw) : "";
   const extId =
     typeof args.external_session_id === "string"
       ? args.external_session_id.trim()
@@ -235,7 +190,7 @@ function extractConchRelayFromEvent(event: DshSessionEventLike): ConchToolRelayH
 function extractFilePathsFromEvent(event: DshSessionEventLike): string[] {
   const data = event.data;
   if (!data) return [];
-  const args = (data.arguments ?? data.input ?? data.args ?? data) as Record<string, unknown>;
+  const args = parseArgsObject(data.arguments ?? data.input ?? data.args ?? data);
   const files: string[] = [];
   for (const key of ["path", "file_path", "filePath", "target_file", "TargetFile"]) {
     const v = args[key];
@@ -261,6 +216,9 @@ export class DshSessionIndexer {
   private readonly sessionQuery?: DshSessionQueryLike;
   private readonly workspaceRegistry?: DshWorkspaceRegistryLike;
   private readonly pendingTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly pendingTitleHints = new Map<string, string>();
+  private syncingAll: Promise<BackfillResult> | null = null;
+  private disposed = false;
 
   constructor(opts: {
     store: SqliteGraphStore;
@@ -275,7 +233,36 @@ export class DshSessionIndexer {
     this.workspaceRegistry = opts.workspaceRegistry;
   }
 
-  async syncAllSessions(): Promise<BackfillResult> {
+  private isHeaderOptOut(header: DshSessionHeaderLike): boolean {
+    const ws = (header.workspaceId || "").trim();
+    const cwd = (header.cwd || "").trim();
+    return Boolean(
+      (ws && this.settingsStore.isOptOut(ws)) || (cwd && this.settingsStore.isOptOut(cwd)),
+    );
+  }
+
+  async syncAllSessions(opts?: { forceFull?: boolean }): Promise<BackfillResult> {
+    if (this.disposed) {
+      return {
+        ok: false,
+        scanned: 0,
+        indexed: 0,
+        skippedOptOut: 0,
+        markedDeleted: 0,
+        detail: "indexer disposed",
+      };
+    }
+    if (this.syncingAll) return this.syncingAll;
+    const run = this.doSyncAllSessions(Boolean(opts?.forceFull));
+    this.syncingAll = run;
+    try {
+      return await run;
+    } finally {
+      if (this.syncingAll === run) this.syncingAll = null;
+    }
+  }
+
+  private async doSyncAllSessions(forceFull: boolean): Promise<BackfillResult> {
     if (!this.sessionQuery?.listSessions) {
       return {
         ok: true,
@@ -289,6 +276,16 @@ export class DshSessionIndexer {
 
     try {
       const sessions = await this.sessionQuery.listSessions();
+      if (this.disposed) {
+        return {
+          ok: false,
+          scanned: 0,
+          indexed: 0,
+          skippedOptOut: 0,
+          markedDeleted: 0,
+          detail: "indexer disposed",
+        };
+      }
       const ids = sessions.map((s) => s.header.id).filter(Boolean);
       const titles = new Map<string, string>();
 
@@ -301,40 +298,94 @@ export class DshSessionIndexer {
             }
           }
         } catch {
-          // 标题批量读取失败时回退 sessionId，不阻断索引
+          // 标题批量读取失败时回退已有标题或 sessionId，不阻断索引
         }
       }
+      if (this.disposed) {
+        return {
+          ok: false,
+          scanned: 0,
+          indexed: 0,
+          skippedOptOut: 0,
+          markedDeleted: 0,
+          detail: "indexer disposed",
+        };
+      }
 
+      const existingSnapshots = this.store.getAllSessionSyncSnapshots();
       const archivedSet = new Set<string>(this.workspaceRegistry?.archivedSessionIds ?? []);
       const liveIds = new Set<string>(ids);
+      const optOutWorkspacesToPurge = new Set<string>(this.settingsStore.get().optOutWorkspaces);
 
       let indexed = 0;
       let skippedOptOut = 0;
 
-      for (const rec of sessions) {
-        const sid = rec.header?.id;
-        if (!sid) continue;
-        const workspaceId = (rec.header.workspaceId || rec.header.cwd || "default").trim();
-        const title = titles.get(sid) ?? sid;
-        if (isInternalBackgroundSession(sid, title, workspaceId)) {
-          liveIds.delete(sid);
-          continue;
+      await this.store.runBulkUpdate(async () => {
+        for (const rec of sessions) {
+          if (this.disposed) break;
+          const sid = rec.header?.id;
+          if (!sid) continue;
+          const workspaceId = (rec.header.workspaceId || rec.header.cwd || "default").trim();
+          const prev = existingSnapshots.get(sid);
+          const rawTitle = titles.get(sid) || (prev?.title && prev.title !== sid ? prev.title : sid);
+          const title = redactSensitiveTokens(rawTitle);
+          if (isInternalBackgroundSession(sid, title, workspaceId)) {
+            liveIds.delete(sid);
+            continue;
+          }
+          if (this.isHeaderOptOut(rec.header)) {
+            skippedOptOut++;
+            liveIds.delete(sid);
+            optOutWorkspacesToPurge.add(workspaceId);
+            if (rec.header.cwd) optOutWorkspacesToPurge.add(rec.header.cwd);
+            continue;
+          }
+          const isArchived = archivedSet.has(sid);
+          const updatedAt =
+            rec.updatedAt ?? rec.header.updatedAt ?? rec.header.createdAt ?? Date.now();
+
+          // 增量短路：未发生任何变更的既有会话跳过磁盘 readSession 与重复写库，避免 5 分钟卡顿
+          if (
+            !forceFull &&
+            prev &&
+            !prev.deleted &&
+            !prev.optOut &&
+            prev.workspaceId === workspaceId &&
+            prev.archived === isArchived &&
+            prev.title === title &&
+            updatedAt <= prev.updatedAt
+          ) {
+            continue;
+          }
+
+          await this.indexSingleSession({
+            header: rec.header,
+            title,
+            archived: isArchived,
+            updatedAt,
+          });
+          indexed++;
         }
-        if (this.settingsStore.isOptOut(workspaceId)) {
-          skippedOptOut++;
-          continue;
+
+        if (!this.disposed) {
+          for (const wsId of optOutWorkspacesToPurge) {
+            this.store.purgeWorkspaceData(wsId);
+          }
+          this.store.syncArchivedSessions(archivedSet);
         }
-        const isArchived = archivedSet.has(sid);
-        await this.indexSingleSession({
-          header: rec.header,
-          title,
-          archived: isArchived,
-          updatedAt: rec.updatedAt ?? rec.header.updatedAt ?? rec.header.createdAt ?? Date.now(),
-        });
-        indexed++;
+      });
+
+      if (this.disposed) {
+        return {
+          ok: false,
+          scanned: sessions.length,
+          indexed,
+          skippedOptOut,
+          markedDeleted: 0,
+          detail: "indexer disposed",
+        };
       }
 
-      this.store.syncArchivedSessions(archivedSet);
       const markedDeleted = this.store.markMissingSessionsDeleted(liveIds);
 
       const detail = `Indexed ${indexed}/${sessions.length} sessions (optOut=${skippedOptOut}, deleted=${markedDeleted})`;
@@ -355,7 +406,13 @@ export class DshSessionIndexer {
       };
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
-      this.store.setSyncState("dsh_sessions", {}, false, detail);
+      // 保留已有 extractorVersion，防止一次偶发同步报错导致下次重启误触发全量清空重建
+      try {
+        const prevCursor = this.store.getSyncState("dsh_sessions")?.cursor ?? {};
+        this.store.setSyncState("dsh_sessions", prevCursor, false, detail);
+      } catch {
+        // Ignore if store closed during teardown
+      }
       return {
         ok: false,
         scanned: 0,
@@ -374,19 +431,23 @@ export class DshSessionIndexer {
     updatedAt: number;
     events?: DshSessionEventLike[];
   }): Promise<void> {
+    if (this.disposed) return;
     const sid = params.header.id;
     const workspaceId = (params.header.workspaceId || params.header.cwd || "default").trim();
-    if (isInternalBackgroundSession(sid, params.title, workspaceId)) return;
+    const safeTitle = redactSensitiveTokens(params.title || sid);
+    if (isInternalBackgroundSession(sid, safeTitle, workspaceId)) return;
     const settings = this.settingsStore.get();
 
-    if (this.settingsStore.isOptOut(workspaceId)) {
+    if (this.isHeaderOptOut(params.header)) {
       this.store.purgeWorkspaceData(workspaceId);
+      if (params.header.cwd) this.store.purgeWorkspaceData(params.header.cwd);
       return;
     }
 
     const existingSummary = this.store.getSessionSummaries([sid])[sid];
+    const resolvedTitle =
+      safeTitle !== sid || !existingSummary?.title ? safeTitle : existingSummary.title;
     const forkSeq = params.header.forkSeq ?? 0;
-    const minSeq = Math.max(existingSummary?.capturedThroughSeq ?? 0, forkSeq);
 
     const origin = normalizeSessionOrigin(params.header.origin);
     const isSubOrSide = origin === "subagent" || origin === "side";
@@ -400,19 +461,34 @@ export class DshSessionIndexer {
         events = [];
       }
     }
+    if (this.disposed) return;
+
+    // 检测原地回溯（eventsMaxSeq < capturedThroughSeq）：若是则回退到 forkSeq 重抽
+    const prevCapturedSeq = existingSummary?.capturedThroughSeq ?? 0;
+    let eventsMaxSeq = 0;
+    for (const ev of events ?? []) {
+      const s = ev.seq ?? 0;
+      if (s > eventsMaxSeq) eventsMaxSeq = s;
+    }
+    const rewoundInPlace = eventsMaxSeq > 0 && prevCapturedSeq > 0 && eventsMaxSeq < prevCapturedSeq;
+    const isFreshExtraction = !existingSummary || rewoundInPlace;
+    const minSeq = isFreshExtraction ? forkSeq : Math.max(prevCapturedSeq, forkSeq);
 
     const incrementalTexts: string[] = [];
     const touchedFiles: string[] = [...(existingSummary?.files ?? [])];
     const conchRelayHits: ConchToolRelayHit[] = [];
     let maxSeq = minSeq;
 
-    for (const ev of events ?? []) {
+    for (let idx = 0; idx < (events ?? []).length; idx++) {
+      const ev = events![idx];
       const seq = ev.seq ?? 0;
       if (seq > maxSeq) maxSeq = seq;
       if (seq > 0 && seq <= minSeq) continue;
+      if (seq === 0 && minSeq > 0) continue;
 
-      if (ev.type === "user/message" || ev.type === "assistant/message" || ev.type === "message") {
-        incrementalTexts.push(...extractTextFromEventData(ev.type, ev.data));
+      const parsedMsg = extractSessionEventMessage(ev);
+      if (parsedMsg) {
+        incrementalTexts.push(...parsedMsg.chunks);
       }
       const files = extractFilePathsFromEvent(ev);
       if (files.length > 0) touchedFiles.push(...files);
@@ -470,7 +546,12 @@ export class DshSessionIndexer {
           scopeKey: "",
           provenance: "conch",
           confidence: 0.98,
-          metadata: { agent: hit.agent, externalSessionId: hit.externalSessionId },
+          metadata: {
+            agent: hit.agent,
+            agentDisplayName: formalAgentDisplayName(hit.agent),
+            externalSessionId: hit.externalSessionId,
+            shortExternalId: hit.externalSessionId.slice(0, 8),
+          },
           updatedAt: params.updatedAt,
         });
         relayEdges.push({
@@ -492,16 +573,19 @@ export class DshSessionIndexer {
       await this.store.applyMutations({ entities: relayEntities, edges: relayEdges });
     }
 
-    // 4. 规则实体提取（subagent/side 只保留标题与谱系边，不膨胀实体计数）
+    // 4. 规则实体提取（严防增量同步覆盖清空历史正文实体：仅首次/回溯全量替换，后续增量轮次叠加合并）
     const tagNames: string[] = [];
     let finalFiles = [...new Set(touchedFiles)].slice(0, 10);
+    const titleChanged = Boolean(existingSummary && existingSummary.title !== resolvedTitle);
+    const shouldExtractRules =
+      !isSubOrSide && (isFreshExtraction || incrementalTexts.length > 0 || titleChanged);
 
-    if (!isSubOrSide) {
+    if (shouldExtractRules) {
       const { candidates, files } = extractRuleEntities(
         {
           sessionId: sid,
           workspaceId,
-          title: params.title,
+          title: resolvedTitle,
           texts: incrementalTexts.slice(-12),
           files: finalFiles,
           origin,
@@ -539,10 +623,14 @@ export class DshSessionIndexer {
         });
       }
 
-      if (entities.length > 0 || aliases.length > 0) {
-        await this.store.applyMutations({ entities, aliases });
+      if (isFreshExtraction) {
+        if (entities.length > 0 || aliases.length > 0) {
+          await this.store.applyMutations({ entities, aliases });
+        }
+        await this.store.replaceSessionEdges(sid, "rule", edges);
+      } else if (entities.length > 0 || aliases.length > 0 || edges.length > 0) {
+        await this.store.applyMutations({ entities, aliases, edges });
       }
-      await this.store.replaceSessionEdges(sid, "rule", edges);
     }
 
     // 5. 写入私有摘要与 trigram FTS 语料
@@ -554,12 +642,12 @@ export class DshSessionIndexer {
         .join(" · ")
         .slice(0, 180) ||
       existingSummary?.summary ||
-      params.title;
+      resolvedTitle;
 
     this.store.upsertSessionSummary({
       sessionId: sid,
       workspaceId,
-      title: params.title,
+      title: resolvedTitle,
       summary: latestSnippet,
       decision: existingSummary?.decision || latestSnippet.slice(0, 120),
       tagsText: tagNames.join(" ") || existingSummary?.tagsText || "",
@@ -567,19 +655,31 @@ export class DshSessionIndexer {
       capturedThroughSeq: maxSeq,
       updatedAt: params.updatedAt,
     });
+
+    // 增量叠加实体后按活跃边重刷 tags_text + FTS，避免只留本轮新词或滞留旧词
+    if (shouldExtractRules && !isFreshExtraction) {
+      this.store.syncSessionSummaryTags(sid);
+    }
   }
 
   scheduleSessionRefresh(sessionHeader: DshSessionHeaderLike, titleHint?: string, delayMs = 1500): void {
+    if (this.disposed) return;
     const sid = sessionHeader.id;
     if (!sid) return;
+    if (titleHint?.trim()) {
+      this.pendingTitleHints.set(sid, titleHint.trim());
+    }
     const prev = this.pendingTimers.get(sid);
     if (prev) clearTimeout(prev);
 
     const timer = setTimeout(() => {
       this.pendingTimers.delete(sid);
+      const savedHint = this.pendingTitleHints.get(sid);
+      this.pendingTitleHints.delete(sid);
+      if (this.disposed) return;
       void (async () => {
-        let title = titleHint || sid;
-        if (!titleHint && this.sessionQuery?.readTitleSnapshots) {
+        let title = savedHint || "";
+        if (!title && this.sessionQuery?.readTitleSnapshots) {
           try {
             const obs = await this.sessionQuery.readTitleSnapshots([sid]);
             const hit = obs.find((o) => o.sessionId === sid && o.status === "fulfilled");
@@ -587,6 +687,10 @@ export class DshSessionIndexer {
           } catch {
             // Fallback to existing title or id
           }
+        }
+        if (this.disposed) return;
+        if (!title) {
+          title = this.store.getSessionSummaries([sid])[sid]?.title || sid;
         }
         const archivedSet = new Set<string>(this.workspaceRegistry?.archivedSessionIds ?? []);
         await this.indexSingleSession({
@@ -605,9 +709,11 @@ export class DshSessionIndexer {
   }
 
   dispose(): void {
+    this.disposed = true;
     for (const timer of this.pendingTimers.values()) {
       clearTimeout(timer);
     }
     this.pendingTimers.clear();
+    this.pendingTitleHints.clear();
   }
 }

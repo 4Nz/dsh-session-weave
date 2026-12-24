@@ -1,0 +1,210 @@
+import type { EdgeKey } from "../store/graph-store.js";
+
+/**
+ * 有限整数裁剪：严防 NaN / Infinity / 负数（如 SQLite LIMIT -1）绕过上限
+ */
+export function clampInt(
+  value: unknown,
+  min: number,
+  max: number,
+  fallback: number,
+): number {
+  const num = typeof value === "number" ? value : typeof value === "string" && value.trim() ? Number(value) : NaN;
+  if (!Number.isFinite(num)) return fallback;
+  const floored = Math.floor(num);
+  if (floored < min) return min;
+  if (floored > max) return max;
+  return floored;
+}
+
+/**
+ * 校验客户端传入的 EdgeKey 结构，防止 undefined / 非法类型污染 user_curation_log
+ */
+export function parseValidEdgeKey(raw: unknown): EdgeKey | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  if (r.srcType !== "session" && r.srcType !== "entity") return null;
+  if (r.dstType !== "session" && r.dstType !== "entity") return null;
+  if (typeof r.srcId !== "string" || !r.srcId.trim() || r.srcId.length > 256) return null;
+  if (typeof r.dstId !== "string" || !r.dstId.trim() || r.dstId.length > 256) return null;
+  if (typeof r.relation !== "string" || !r.relation.trim() || r.relation.length > 128) return null;
+  return {
+    srcType: r.srcType,
+    srcId: r.srcId.trim(),
+    relation: r.relation.trim(),
+    dstType: r.dstType,
+    dstId: r.dstId.trim(),
+  };
+}
+
+export interface WeaveRpcResult<T = unknown> {
+  ok: boolean;
+  value?: T;
+  error?: { code: string; message: string };
+}
+
+export interface StagedSessionRefDto {
+  sessionId: string;
+  label: string;
+  workspaceName?: string;
+  mode?: "summary" | "full";
+}
+
+export interface HoverMetaItemDto {
+  summary: string;
+  decision?: string;
+  summarySource?: "llm" | "rule";
+  tags: string[];
+  tagItems?: Array<{ name: string; kind: string }>;
+  agents?: string[];
+  agentKeys?: Array<{ agent: string; displayName: string }>;
+  file?: string;
+}
+
+export interface SearchHitDto {
+  sessionId: string;
+  workspaceId: string;
+  archived?: boolean;
+  title: string;
+  summary: string;
+  decision?: string;
+  tags: Array<{ id: string; kind?: string; canonicalName: string }>;
+  updatedAt: number;
+}
+
+export interface SubgraphReasonDto {
+  relation: string;
+  viaEntity?: string;
+  provenance?: string;
+  confidence?: number;
+}
+
+export interface SubgraphNodeDto {
+  sessionId: string;
+  workspaceId: string;
+  archived?: boolean;
+  hop: number;
+  score: number;
+  updatedAt: number;
+  reasons: SubgraphReasonDto[];
+}
+
+export interface SubgraphEntityDto {
+  id: string;
+  kind: string;
+  canonicalName: string;
+  sessionCount: number;
+  metadata?: Record<string, unknown>;
+}
+
+export interface SubgraphEdgeDto {
+  id: string;
+  srcType: "session" | "entity";
+  srcId: string;
+  dstType: "session" | "entity";
+  dstId: string;
+  relation: string;
+  provenance: string;
+  confidence: number;
+  pinned?: boolean;
+}
+
+export interface OverviewPayloadDto {
+  hubs: Array<{
+    id: string;
+    kind: "entity" | "external_session" | "agent";
+    label: string;
+    sublabel: string;
+    sessionCount: number;
+    metadata?: Record<string, unknown>;
+  }>;
+  sessions: Array<{
+    sessionId: string;
+    workspaceId: string;
+    archived?: boolean;
+    title: string;
+    summary: string;
+    decision: string;
+    summarySource?: "llm" | "rule";
+    files: string[];
+    updatedAt: number;
+  }>;
+  links: Array<{
+    fromId: string;
+    toId: string;
+    relation: string;
+    provenance: string;
+    confidence: number;
+    pinned: boolean;
+  }>;
+  totalAvailableSessions?: number;
+}
+
+export interface SummaryViewDto {
+  title: string;
+  summary: string;
+  decision?: string;
+  summarySource?: "llm" | "rule";
+  files?: string[];
+  archived?: boolean;
+}
+
+export interface TopEntityViewDto {
+  id: string;
+  kind: string;
+  canonicalName: string;
+  sessionCount: number;
+}
+
+export interface WorkspaceViewDto {
+  workspaceId: string;
+  displayName?: string;
+  sessionCount: number;
+  optOut: boolean;
+}
+
+export interface AgentViewDto {
+  agent: string;
+  displayName: string;
+  linkedDshSessionCount: number;
+}
+
+export interface HealthPayloadDto {
+  store: { ok: boolean; latencyMs: number; detail?: string };
+  stats: {
+    sessions: number;
+    activeSessions: number;
+    archivedSessions: number;
+    entities: number;
+    externalSessions: number;
+    edges: number;
+    pinnedEdges: number;
+    suppressedEdges: number;
+    curationOps: number;
+  };
+  backend: { backendId: string; displayName: string; isCustomProvider: boolean };
+  conch: { schemaOk: boolean; detail: string; lastSyncedAt: number } | null;
+  llm?: {
+    available: boolean;
+    model?: string;
+    cachedSummaries: number;
+    eligibleSessions?: number;
+    pendingIdleCount?: number;
+  };
+  defaultMaxReferences?: number;
+}
+
+export interface SettingsPayloadDto {
+  enableConchSync: boolean;
+  enableL2Identifiers: boolean;
+  enableLlmSummary: boolean;
+  llmSummaryTurns: number;
+  llmIdleDelaySec: number;
+  llmSweepIntervalMin: number;
+  showSidebarTags: boolean;
+  showHoverSummary: boolean;
+  customKeywords: string[];
+  optOutWorkspaces: string[];
+  defaultMaxHops: 1 | 2;
+  maxReferencesOverride: number | null;
+}

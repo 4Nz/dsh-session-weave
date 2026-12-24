@@ -1,5 +1,4 @@
 import type {
-  EdgeKey,
   GraphEdge,
   SessionTopologyNode,
   SubgraphQuery,
@@ -19,14 +18,14 @@ import {
   type DshSessionIndexer,
   type DshWorkspaceRegistryLike,
 } from "../indexer/session-sync.js";
-import { formatNativeSessionMention, planMentionInsertion } from "./mention.js";
-import {
-  buildL1ReferenceContextMessage,
-  type StagedRefMode,
-  type StagedSessionRef,
-} from "./reference-context.js";
+import { redactSensitiveTokens } from "../shared/event-text.js";
+import { clampInt } from "../shared/rpc-protocol.js";
+import { planMentionInsertion } from "./mention.js";
+import type { StagedRefMode, StagedSessionRef } from "./reference-context.js";
 import type { LlmSessionSummarizer } from "./llm-summarizer.js";
 import { WeaveSettingsStore, type WeaveSettings } from "./settings-store.js";
+import { handleCurateRpc } from "./curate-handlers.js";
+import { StagedRefsManager } from "./staged-refs.js";
 
 export const WEAVE_ENDPOINTS = [
   "health",
@@ -86,14 +85,12 @@ export class WeaveService {
   private readonly baseRuleConfig: RuleExtractConfig;
   private readonly defaultMaxReferences: number;
   private readonly backendMeta: BackendMeta;
-  private readonly stagedRefs = new Map<string, StagedSessionRef[]>();
-  private readonly boundMessageInjections = new Map<
-    string,
-    {
-      l1Message: Record<string, unknown>;
-      fullMentionLine: string;
-    }
-  >();
+  private readonly stagedRefsManager: StagedRefsManager;
+  private rebuildInflight: Promise<{
+    replayedCurationOps: number;
+    sessions?: BackfillResult;
+    conch?: ConchSyncResult;
+  }> | null = null;
 
   constructor(opts: WeaveServiceOptions) {
     this.store = opts.store;
@@ -116,6 +113,11 @@ export class WeaveService {
       displayName: "Built-in SQLite (node:sqlite)",
       isCustomProvider: false,
     };
+    this.stagedRefsManager = new StagedRefsManager({
+      store: this.store,
+      getEffectiveMaxReferences: () => this.getEffectiveMaxReferences(),
+      isSessionOptOut: (sid) => this.isSessionOptOut(sid),
+    });
   }
 
   private getEffectiveRuleConfig(): RuleExtractConfig {
@@ -128,147 +130,47 @@ export class WeaveService {
   }
 
   private getEffectiveMaxReferences(requestOverride?: number): number {
-    if (typeof requestOverride === "number" && requestOverride > 0) return requestOverride;
+    if (typeof requestOverride === "number" && Number.isFinite(requestOverride) && requestOverride > 0) {
+      return clampInt(requestOverride, 1, 20, this.defaultMaxReferences);
+    }
     const s = this.settingsStore.get();
-    return s.maxReferencesOverride ?? this.defaultMaxReferences;
+    return clampInt(s.maxReferencesOverride ?? this.defaultMaxReferences, 1, 20, 3);
+  }
+
+  private isSessionOptOut(sessionId: string): boolean {
+    const sid = sessionId.trim();
+    if (!sid) return false;
+    const meta = this.store.getSessionMeta(sid);
+    if (meta?.optOut) return true;
+    const sum = this.store.getSessionSummaries([sid])[sid];
+    const wsId = meta?.workspaceId || sum?.workspaceId || "";
+    const cwd = meta?.cwd || "";
+    return Boolean(
+      (wsId && this.settingsStore.isOptOut(wsId, cwd)) ||
+        (cwd && this.settingsStore.isOptOut(cwd)),
+    );
   }
 
   /**
-   * 暂存某会话输入区左上角已挂载的引用卡片（最多 maxReferences 条，自动去重并排除当前会话）
+   * 暂存某会话输入区左上角已挂载的引用卡片（最多 maxReferences 条，自动去重、排除当前会话与 opt-out 隐私会话）
    */
   setStagedRefs(targetSessionId: string, refs: StagedSessionRef[]): StagedSessionRef[] {
-    const sid = targetSessionId.trim();
-    if (!sid) return [];
-    const cap = this.getEffectiveMaxReferences();
-    const seen = new Set<string>();
-    const clean: StagedSessionRef[] = [];
-    for (const raw of refs) {
-      const refId = typeof raw?.sessionId === "string" ? raw.sessionId.trim() : "";
-      if (!refId || refId === sid || seen.has(refId)) continue;
-      seen.add(refId);
-      clean.push({
-        sessionId: refId,
-        label: (typeof raw.label === "string" && raw.label.trim() ? raw.label.trim() : refId).slice(0, 80),
-        workspaceName:
-          typeof raw.workspaceName === "string" && raw.workspaceName.trim()
-            ? raw.workspaceName.trim().slice(0, 40)
-            : undefined,
-        mode: raw.mode === "full" ? "full" : "summary",
-      });
-      if (clean.length >= cap) break;
-    }
-    if (clean.length === 0) {
-      this.stagedRefs.delete(sid);
-    } else {
-      this.stagedRefs.set(sid, clean);
-    }
-    return clean;
+    return this.stagedRefsManager.setStagedRefs(targetSessionId, refs);
   }
 
   getStagedRefs(targetSessionId: string): StagedSessionRef[] {
-    return [...(this.stagedRefs.get(targetSessionId.trim()) ?? [])];
+    return this.stagedRefsManager.getStagedRefs(targetSessionId);
   }
 
   /**
-   * 分层按需引用上下文注入（agent/pre-step 内层）：
-   * - 默认（mode="summary"）：独立附加 L1 精简 `<session-weave-references>`（标题 + 工作区 + AI 概括 + 涉及文件 + 关联脉络），
-   *   不向用户消息塞入 base64 mention（避免原生 64KB 全文灌水），模型需要具体代码/报错时按需调用只读工具 `read_weave_session`。
-   * - 可选（mode="full"）：除 L1 关系导读外，同时为该条追加规范 `dsh-session` mention 交由外层官方 dsh-session-reference 注入完整对话快照。
+   * 分层按需引用上下文注入（agent/pre-step 内层，委派至 StagedRefsManager）
    */
-  async applyStagedRefsToStepMessages(
+  applyStagedRefsToStepMessages(
     targetSessionId: string,
     messages: unknown[],
     opts?: { hasReadTool?: boolean },
   ): Promise<unknown[]> {
-    const sid = targetSessionId.trim();
-    if (!sid || !Array.isArray(messages) || messages.length === 0) return messages;
-
-    let userIdx = -1;
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const m = messages[i] as Record<string, unknown> | undefined;
-      const src = m?.source as Record<string, unknown> | undefined;
-      if (src?.kind === "user" && Array.isArray(m?.content)) {
-        userIdx = i;
-        break;
-      }
-    }
-    if (userIdx < 0) return messages;
-
-    const userMsg = messages[userIdx] as Record<string, unknown>;
-    const msgId = typeof userMsg.id === "string" && userMsg.id ? `${sid}:${userMsg.id}` : "";
-
-    let binding = msgId ? this.boundMessageInjections.get(msgId) : undefined;
-    if (!binding) {
-      const pending = this.stagedRefs.get(sid);
-      if (!pending || pending.length === 0) return messages;
-
-      const l1Message = await buildL1ReferenceContextMessage({
-        store: this.store,
-        targetSessionId: sid,
-        refs: pending,
-        hasReadTool: opts?.hasReadTool !== false,
-      });
-      const fullMentionLine = pending
-        .filter((r) => r.mode === "full")
-        .map((r) => formatNativeSessionMention(r.sessionId, r.label))
-        .join(" ");
-
-      this.stagedRefs.delete(sid);
-      binding = { l1Message, fullMentionLine };
-      if (msgId) {
-        this.boundMessageInjections.set(msgId, binding);
-        if (this.boundMessageInjections.size > 60) {
-          const oldest = this.boundMessageInjections.keys().next().value;
-          if (oldest) this.boundMessageInjections.delete(oldest);
-        }
-      }
-    }
-
-    const nextMessages = [...messages];
-
-    // 1. 若有显式切为「全文」模式的卡片，追加规范 mention 给外层官方 dsh-session-reference 解析
-    if (binding.fullMentionLine) {
-      const content = [...(userMsg.content as Array<Record<string, unknown>>)];
-      const existingText = content
-        .filter((b) => b?.type === "text" && typeof b.text === "string")
-        .map((b) => String(b.text))
-        .join("\n");
-      if (!existingText.includes(binding.fullMentionLine)) {
-        let lastTextIdx = -1;
-        for (let i = content.length - 1; i >= 0; i--) {
-          if (content[i]?.type === "text" && typeof content[i]?.text === "string") {
-            lastTextIdx = i;
-            break;
-          }
-        }
-        if (lastTextIdx >= 0) {
-          const prevText = String(content[lastTextIdx].text ?? "");
-          content[lastTextIdx] = {
-            ...content[lastTextIdx],
-            text: prevText.trim()
-              ? `${prevText}\n${binding.fullMentionLine}`
-              : binding.fullMentionLine,
-          };
-        } else {
-          content.push({ type: "text", text: binding.fullMentionLine });
-        }
-        nextMessages[userIdx] = {
-          ...userMsg,
-          content,
-        };
-      }
-    }
-
-    // 2. 紧跟在用户消息之后插入 L1 关系与摘要索引消息（不重复插入）
-    const alreadyInjected = nextMessages.some((m) => {
-      const rec = m as Record<string, unknown> | undefined;
-      return rec?.id === binding!.l1Message.id;
-    });
-    if (!alreadyInjected) {
-      nextMessages.splice(userIdx + 1, 0, binding.l1Message);
-    }
-
-    return nextMessages;
+    return this.stagedRefsManager.applyToStepMessages(targetSessionId, messages, opts);
   }
 
   /**
@@ -347,17 +249,19 @@ export class WeaveService {
       });
     }
 
-    const fallbackSummary =
+    const safeTitle = redactSensitiveTokens(input.title);
+    const fallbackSummary = redactSensitiveTokens(
       input.summary?.trim() ||
-      input.texts.find((t) => t.trim().length > 0)?.trim().slice(0, 160) ||
-      input.title;
+        input.texts.find((t) => t.trim().length > 0)?.trim().slice(0, 160) ||
+        safeTitle,
+    );
 
     this.store.upsertSessionSummary({
       sessionId: input.sessionId,
       workspaceId: input.workspaceId,
-      title: input.title,
+      title: safeTitle,
       summary: fallbackSummary,
-      decision: input.decision?.trim() || fallbackSummary.slice(0, 100),
+      decision: redactSensitiveTokens(input.decision?.trim() || fallbackSummary.slice(0, 100)),
       tagsText: tagNames.join(" "),
       files,
       capturedThroughSeq: input.capturedThroughSeq ?? 0,
@@ -365,7 +269,7 @@ export class WeaveService {
     });
   }
 
-  async syncConch(): Promise<ConchSyncResult> {
+  async syncConch(opts?: { force?: boolean }): Promise<ConchSyncResult> {
     if (!this.settingsStore.get().enableConchSync) {
       return {
         ok: true,
@@ -386,7 +290,7 @@ export class WeaveService {
         detail: "Conch adapter not configured",
       };
     }
-    return this.conchAdapter.syncOnce();
+    return this.conchAdapter.syncOnce(opts);
   }
 
   async rebuildDerivedIndex(): Promise<{
@@ -394,17 +298,33 @@ export class WeaveService {
     sessions?: BackfillResult;
     conch?: ConchSyncResult;
   }> {
-    const ops = this.store.clearDerivedCacheForRebuild();
-    const sessions = this.sessionIndexer ? await this.sessionIndexer.syncAllSessions() : undefined;
-    const conch = this.conchAdapter ? await this.syncConch() : undefined;
-    if (ops.length > 0) {
-      await this.store.replayCurationLog(ops);
+    if (this.rebuildInflight) return this.rebuildInflight;
+    const run = (async () => {
+      this.store.clearDerivedCacheForRebuild();
+      const sessions = this.sessionIndexer
+        ? await this.sessionIndexer.syncAllSessions({ forceFull: true })
+        : undefined;
+      if (sessions && !sessions.ok) {
+        throw new Error(`Rebuild session sync failed: ${sessions.detail}`);
+      }
+      const conch = this.conchAdapter ? await this.syncConch({ force: true }) : undefined;
+      // 回放前重新读取最新整理日志，确保重建窗口内并发写入的人工整理不丢失
+      const latestOps = await this.store.listCurationLog();
+      if (latestOps.length > 0) {
+        await this.store.replayCurationLog(latestOps);
+      }
+      return {
+        replayedCurationOps: latestOps.length,
+        sessions,
+        conch,
+      };
+    })();
+    this.rebuildInflight = run;
+    try {
+      return await run;
+    } finally {
+      if (this.rebuildInflight === run) this.rebuildInflight = null;
     }
-    return {
-      replayedCurationOps: ops.length,
-      sessions,
-      conch,
-    };
   }
 
   async call(endpoint: WeaveEndpoint, rawPayload: unknown): Promise<WeaveResult> {
@@ -448,9 +368,10 @@ export class WeaveService {
               tagFilter: typeof p.tagFilter === "string" ? p.tagFilter : undefined,
               agentFilter: typeof p.agentFilter === "string" ? p.agentFilter : undefined,
               includeArchived: Boolean(p.includeArchived),
-              limit: typeof p.limit === "number" ? p.limit : 30,
+              limit: clampInt(p.limit, 1, 200, 30),
             },
             this.nativeSearch,
+            { isOptOut: (wsId, cwd) => this.settingsStore.isOptOut(wsId, cwd) },
           );
           return { ok: true, value: result };
         }
@@ -458,14 +379,18 @@ export class WeaveService {
         case "subgraph": {
           const query: SubgraphQuery = {
             seedSessionIds: Array.isArray(p.seedSessionIds)
-              ? p.seedSessionIds.map(String).filter(Boolean)
+              ? p.seedSessionIds
+                  .filter((x): x is string => typeof x === "string")
+                  .map((s) => s.trim())
+                  .filter((sid) => Boolean(sid) && !this.isSessionOptOut(sid))
+                  .slice(0, 10)
               : [],
             workspaceId: typeof p.workspaceId === "string" ? p.workspaceId : "",
             maxHops: p.maxHops === 2 ? 2 : 1,
             includeArchived: Boolean(p.includeArchived),
             crossWorkspace: Boolean(p.crossWorkspace),
             agentFilter: typeof p.agentFilter === "string" ? p.agentFilter : undefined,
-            limit: typeof p.limit === "number" ? p.limit : 36,
+            limit: clampInt(p.limit, 1, 200, 36),
           };
           const sub = await this.store.querySubgraph(query);
           const sessionIds = [
@@ -482,16 +407,28 @@ export class WeaveService {
             tagFilter: typeof p.tagFilter === "string" ? p.tagFilter : undefined,
             kindFilter: typeof p.kindFilter === "string" ? p.kindFilter : undefined,
             focusSessionId: typeof p.focusSessionId === "string" ? p.focusSessionId : undefined,
-            sessionIds: Array.isArray(p.sessionIds) ? p.sessionIds.map(String).filter(Boolean) : undefined,
+            sessionIds: Array.isArray(p.sessionIds)
+              ? p.sessionIds
+                  .filter((x): x is string => typeof x === "string")
+                  .map((s) => s.trim())
+                  .filter(Boolean)
+                  .slice(0, 40)
+              : undefined,
             queryLabel: typeof p.queryLabel === "string" ? p.queryLabel : undefined,
             includeArchived: Boolean(p.includeArchived),
-            limit: typeof p.limit === "number" ? p.limit : 12,
+            limit: clampInt(p.limit, 6, 40, 12),
           });
           return { ok: true, value: overview };
         }
 
         case "hover_meta": {
-          const ids = Array.isArray(p.sessionIds) ? p.sessionIds.map(String).slice(0, 50) : [];
+          const ids = Array.isArray(p.sessionIds)
+            ? p.sessionIds
+                .filter((x): x is string => typeof x === "string")
+                .map((s) => s.trim())
+                .filter(Boolean)
+                .slice(0, 50)
+            : [];
           const [summaries, entityMap] = await Promise.all([
             Promise.resolve(this.store.getSessionSummaries(ids)),
             this.store.getSessionEntities(ids, { limitPerSession: 6 }),
@@ -510,8 +447,8 @@ export class WeaveService {
             }
           > = {};
           for (const id of ids) {
-            const sum = summaries[id];
-            const ents = entityMap[id] ?? [];
+            const sum = Object.hasOwn(summaries, id) ? summaries[id] : undefined;
+            const ents = Object.hasOwn(entityMap, id) ? entityMap[id] : [];
             const entityEnts = ents.filter((e) => e.kind !== "external_session").slice(0, 3);
             const tags = entityEnts.map((e) => e.canonicalName);
             const tagItems = entityEnts.map((e) => ({ name: e.canonicalName, kind: e.kind }));
@@ -544,7 +481,7 @@ export class WeaveService {
 
         case "top_entities": {
           const wsId = typeof p.workspaceId === "string" && p.workspaceId ? p.workspaceId : null;
-          const limit = typeof p.limit === "number" ? p.limit : 20;
+          const limit = clampInt(p.limit, 1, 100, 20);
           const kindFilter = typeof p.kindFilter === "string" ? p.kindFilter : undefined;
           const entities = await this.store.listWorkspaceTopEntities(wsId, limit, kindFilter);
           return { ok: true, value: { entities } };
@@ -641,191 +578,29 @@ export class WeaveService {
         }
 
         case "curate": {
-          const op = String(p.op ?? "");
-          if (op === "merge") {
-            await this.store.mergeEntities(String(p.sourceId), String(p.targetId));
-          } else if (op === "unmerge") {
-            await this.store.unmergeEntity(String(p.entityId));
-          } else if (op === "suppress_edge") {
-            await this.store.suppressEdge(p.edgeKey as EdgeKey);
-          } else if (op === "restore_edge") {
-            await this.store.restoreEdge(p.edgeKey as EdgeKey);
-          } else if (op === "pin_edge") {
-            await this.store.pinEdge(p.edgeKey as EdgeKey, Boolean(p.pinned));
-          } else if (op === "mute_entity") {
-            await this.store.muteEntity(String(p.entityId), Boolean(p.muted));
-          } else if (op === "dismiss_suggestion") {
-            this.store.addMergeBlock(String(p.entityA), String(p.entityB), "dismissed");
-          } else if (op === "stage_refs") {
-            const targetSid = String(p.targetSessionId ?? "").trim();
-            const rawRefs = Array.isArray(p.refs) ? (p.refs as StagedSessionRef[]) : [];
-            const saved = this.setStagedRefs(targetSid, rawRefs);
-            return { ok: true, value: { targetSessionId: targetSid, refs: saved } };
-          } else if (op === "get_staged_refs") {
-            const targetSid = String(p.targetSessionId ?? "").trim();
-            return { ok: true, value: { targetSessionId: targetSid, refs: this.getStagedRefs(targetSid) } };
-          } else if (op === "get_session_tags") {
-            const sid = String(p.sessionId ?? "").trim();
-            if (!sid) {
-              return { ok: false, error: { code: "invalid_session", message: "缺少 sessionId" } };
-            }
-            const sum = this.store.getSessionSummaries([sid])[sid];
-            const wsId = sum?.workspaceId ?? "";
-            const tags = this.store.listSessionTags(sid);
-            const activeNames = new Set(tags.map((t) => t.name.toLowerCase()));
-            // 优先展示同工作区已有标签，再用全局热门标签补齐（去重，最多返回 24 个）
-            const [wsEnts, globalEnts] = await Promise.all([
-              wsId ? this.store.listWorkspaceTopEntities(wsId, 20) : Promise.resolve([]),
-              this.store.listWorkspaceTopEntities(null, 40),
-            ]);
-            const seen = new Set(activeNames);
-            const suggestions: Array<{ name: string; kind: string; sessionCount: number }> = [];
-            for (const e of [...wsEnts, ...globalEnts]) {
-              if (e.kind === "external_session") continue;
-              const key = e.canonicalName.toLowerCase();
-              if (seen.has(key)) continue;
-              seen.add(key);
-              suggestions.push({
-                name: e.canonicalName,
-                kind: e.kind,
-                sessionCount: e.sessionCount,
-              });
-              if (suggestions.length >= 24) break;
-            }
-            return {
-              ok: true,
-              value: {
-                sessionId: sid,
-                title: sum?.title ?? sid,
-                tags,
-                suggestions,
-              },
-            };
-          } else if (op === "add_session_tag") {
-            const sid = String(p.sessionId ?? "").trim();
-            if (!sid) {
-              return { ok: false, error: { code: "invalid_session", message: "缺少 sessionId" } };
-            }
-            const sum = this.store.getSessionSummaries([sid])[sid];
-            if (sum?.workspaceId && this.settingsStore.isOptOut(sum.workspaceId)) {
-              return { ok: false, error: { code: "opt_out_workspace", message: "该工作区已排除索引，无法编辑标签" } };
-            }
-            const kind = p.kind === "service" || p.kind === "feature" ? p.kind : "concept";
-            const rawList = Array.isArray(p.tags)
-              ? p.tags.map((x) => String(x ?? ""))
-              : typeof p.tag === "string"
-                ? p.tag.split(/[,，\n]+/)
-                : [];
-            const added: string[] = [];
-            for (const raw of rawList) {
-              const res = await this.store.addManualSessionTag(sid, raw, kind);
-              if (res) added.push(res.name);
-            }
-            return {
-              ok: true,
-              value: {
-                sessionId: sid,
-                added,
-                tags: this.store.listSessionTags(sid),
-              },
-            };
-          } else if (op === "remove_session_tag") {
-            const sid = String(p.sessionId ?? "").trim();
-            if (!sid) {
-              return { ok: false, error: { code: "invalid_session", message: "缺少 sessionId" } };
-            }
-            const sum = this.store.getSessionSummaries([sid])[sid];
-            if (sum?.workspaceId && this.settingsStore.isOptOut(sum.workspaceId)) {
-              return { ok: false, error: { code: "opt_out_workspace", message: "该工作区已排除索引，无法编辑标签" } };
-            }
-            const rawList = Array.isArray(p.tags)
-              ? p.tags.map((x) => String(x ?? ""))
-              : typeof p.tag === "string"
-                ? [p.tag]
-                : [];
-            const removed: string[] = [];
-            for (const raw of rawList) {
-              if (await this.store.removeSessionTag(sid, raw)) {
-                removed.push(raw);
-              }
-            }
-            return {
-              ok: true,
-              value: {
-                sessionId: sid,
-                removed,
-                tags: this.store.listSessionTags(sid),
-              },
-            };
-          } else if (op === "set_session_tags") {
-            const sid = String(p.sessionId ?? "").trim();
-            if (!sid) {
-              return { ok: false, error: { code: "invalid_session", message: "缺少 sessionId" } };
-            }
-            const sum = this.store.getSessionSummaries([sid])[sid];
-            if (sum?.workspaceId && this.settingsStore.isOptOut(sum.workspaceId)) {
-              return { ok: false, error: { code: "opt_out_workspace", message: "该工作区已排除索引，无法编辑标签" } };
-            }
-            const kind = p.kind === "service" || p.kind === "feature" ? p.kind : "concept";
-            const desiredRaw = Array.isArray(p.tags) ? p.tags.map((x) => String(x ?? "").trim()).filter(Boolean) : [];
-            const desiredLower = new Set(desiredRaw.map((t) => t.toLowerCase()));
-            const current = this.store.listSessionTags(sid);
-            for (const cur of current) {
-              if (!desiredLower.has(cur.name.toLowerCase())) {
-                await this.store.removeSessionTag(sid, cur.entityId);
-              }
-            }
-            for (const t of desiredRaw) {
-              await this.store.addManualSessionTag(sid, t, kind);
-            }
-            return {
-              ok: true,
-              value: {
-                sessionId: sid,
-                tags: this.store.listSessionTags(sid),
-              },
-            };
-          } else if (op === "summarize_session") {
-            if (!this.llmSummarizer) {
-              return { ok: false, error: { code: "llm_unavailable", message: "LLM 摘要服务未启用" } };
-            }
-            const sid = String(p.sessionId ?? "").trim();
-            const outcome = await this.llmSummarizer.summarizeSession(sid, {
-              force: Boolean(p.force),
-            });
-            if (!outcome.ok) {
-              return {
-                ok: false,
-                error: { code: "llm_summary_failed", message: outcome.reason ?? "LLM 摘要生成失败" },
-              };
-            }
-            return { ok: true, value: outcome };
-          } else if (op === "summarize_recent") {
-            if (!this.llmSummarizer) {
-              return { ok: false, error: { code: "llm_unavailable", message: "LLM 摘要服务未启用" } };
-            }
-            const limit = typeof p.limit === "number" ? p.limit : 15;
-            const outcome = await this.llmSummarizer.summarizeRecent(limit);
-            if (!outcome.ok) {
-              return {
-                ok: false,
-                error: { code: "llm_summary_failed", message: outcome.reason ?? "批量 LLM 摘要失败" },
-              };
-            }
-            return { ok: true, value: outcome };
-          } else {
-            return { ok: false, error: { code: "invalid_op", message: `Unknown curation op: ${op}` } };
-          }
-          return { ok: true, value: { applied: op } };
+          return handleCurateRpc(p, {
+            store: this.store,
+            llmSummarizer: this.llmSummarizer,
+            isSessionOptOut: (sid) => this.isSessionOptOut(sid),
+            setStagedRefs: (targetSid, refs) => this.setStagedRefs(targetSid, refs),
+            getStagedRefs: (targetSid) => this.getStagedRefs(targetSid),
+          });
         }
 
         case "plan_mention": {
+          const safeSelected = Array.isArray(p.selected)
+            ? p.selected
+                .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === "object"))
+                .map((x) => ({
+                  sessionId: typeof x.sessionId === "string" ? x.sessionId.trim() : "",
+                  label: typeof x.label === "string" ? x.label : "",
+                }))
+                .filter((x) => Boolean(x.sessionId) && !this.isSessionOptOut(x.sessionId))
+            : [];
           const plan = planMentionInsertion({
             currentInputText: typeof p.currentInputText === "string" ? p.currentInputText : "",
             currentSessionId: typeof p.currentSessionId === "string" ? p.currentSessionId : "",
-            selected: Array.isArray(p.selected)
-              ? (p.selected as Array<{ sessionId: string; label: string }>)
-              : [],
+            selected: safeSelected,
             maxReferences: this.getEffectiveMaxReferences(
               typeof p.maxReferences === "number" ? p.maxReferences : undefined,
             ),
@@ -844,12 +619,17 @@ export class WeaveService {
         }
 
         case "settings_update": {
-          const prevOptOut = new Set(this.settingsStore.get().optOutWorkspaces);
+          const prevSettings = this.settingsStore.get();
+          const prevOptOut = new Set(prevSettings.optOutWorkspaces);
           const updated = this.settingsStore.update(p as Partial<WeaveSettings>);
-          // 敏感工作区开启 opt-out 时立即清除已有派生摘要与边（零残留）
+          if (prevSettings.enableLlmSummary && !updated.enableLlmSummary) {
+            this.llmSummarizer?.cancelPending();
+          }
+          // 敏感工作区开启 opt-out 时立即清除已有派生摘要、LLM 缓存与边，并取消待跑定时任务
           for (const wsId of updated.optOutWorkspaces) {
             if (!prevOptOut.has(wsId)) {
               this.store.purgeWorkspaceData(wsId);
+              this.llmSummarizer?.cancelPendingForWorkspace(wsId);
             }
           }
           return { ok: true, value: { settings: updated } };

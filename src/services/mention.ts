@@ -34,15 +34,16 @@ export function extractExistingMentionIds(inputText: string): Set<string> {
  * 安全转义 mention 显示标签，防止破坏 Markdown 链接结构
  */
 export function escapeMentionLabel(label: string): string {
-  return label
-    .replace(/[\r\n]+/g, " ")
+  // 先按 Unicode 码点截断到 80 字符，再执行转义：防止把转义序列 `\]` / `\\` 或 emoji 代理对从中间劈断
+  const truncated = Array.from(label.replace(/[\r\n]+/g, " ").trim())
+    .slice(0, 80)
+    .join("");
+  return truncated
     .replace(/\\/g, "\\\\")
     .replace(/\[/g, "\\[")
     .replace(/\]/g, "\\]")
     .replace(/\(/g, "\\(")
-    .replace(/\)/g, "\\)")
-    .trim()
-    .slice(0, 80);
+    .replace(/\)/g, "\\)");
 }
 
 /**
@@ -73,30 +74,35 @@ export function planMentionInsertion(params: {
   selected: Array<{ sessionId: string; label: string }>;
   maxReferences: number;
 }): MentionQuotaCheck {
+  const safeMax =
+    typeof params.maxReferences === "number" && Number.isFinite(params.maxReferences)
+      ? Math.max(1, Math.min(20, Math.floor(params.maxReferences)))
+      : 3;
   const existing = extractExistingMentionIds(params.currentInputText);
   const toInsert: Array<{ sessionId: string; label: string }> = [];
   const skippedDuplicates: string[] = [];
   const seenNew = new Set<string>();
 
   for (const item of params.selected) {
-    if (item.sessionId === params.currentSessionId) continue;
-    if (existing.has(item.sessionId) || seenNew.has(item.sessionId)) {
-      skippedDuplicates.push(item.sessionId);
+    const sid = typeof item?.sessionId === "string" ? item.sessionId.trim() : "";
+    if (!sid || sid === params.currentSessionId) continue;
+    if (existing.has(sid) || seenNew.has(sid)) {
+      skippedDuplicates.push(sid);
       continue;
     }
-    seenNew.add(item.sessionId);
-    toInsert.push(item);
+    seenNew.add(sid);
+    toInsert.push({ sessionId: sid, label: typeof item.label === "string" ? item.label : sid });
   }
 
   const totalUnique = existing.size + toInsert.length;
-  const exceeded = totalUnique > params.maxReferences;
-  const remainingAfterInsert = Math.max(0, params.maxReferences - totalUnique);
+  const exceeded = totalUnique > safeMax;
+  const remainingAfterInsert = Math.max(0, safeMax - totalUnique);
   const formattedText = exceeded
     ? ""
     : toInsert.map((i) => formatNativeSessionMention(i.sessionId, i.label)).join(" ");
 
   return {
-    maxReferences: params.maxReferences,
+    maxReferences: safeMax,
     existingIds: [...existing],
     toInsert,
     skippedDuplicates,

@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -37,16 +37,6 @@ describe("ConchSnapshotAdapter whole-table diff & temporal route tombstones", ()
     const dir = mkdtempSync(join(tmpdir(), "weave-conch-"));
     try {
       const conchPath = join(dir, "agent-relay.sqlite");
-      writeFileSync(
-        join(dir, "agent-aliases.json"),
-        JSON.stringify({
-          format: 1,
-          agents: {
-            claude: { display_name: "Claude", aliases: [] },
-            agy: { display_name: "哈基米", aliases: [] },
-          },
-        }),
-      );
       const mock = createMockConchDb(conchPath, 13);
       mock
         .prepare("INSERT INTO relay_bridge VALUES ('b1', 'claude', 'ext-uuid-1', 'dsh-s1', 0)")

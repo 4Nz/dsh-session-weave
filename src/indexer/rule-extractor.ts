@@ -50,9 +50,36 @@ const GENERIC_NOISE_IDENTIFIERS = new Set([
   "toolid",
 ]);
 
-const FILE_PATH_RE = /(?:^|[\s`"'(])([a-zA-Z0-9_.-]+(?:\/[a-zA-Z0-9_.-]+)+\.[a-zA-Z0-9]{1,8})/g;
+const FILE_PATH_RE = /(?:^|[\s`"'(])(\/?[a-zA-Z0-9_.-]+(?:\/[a-zA-Z0-9_.-]+)+\.[a-zA-Z0-9]{1,8})/g;
 const CAMEL_OR_KEY_ID_RE = /\b([a-z][a-zA-Z0-9]{1,24}(?:Id|ID|Key|Token|Service|Worker|Pool))\b/g;
-const SQL_TABLE_RE = /\b(?:FROM|JOIN|INTO|UPDATE)\s+`?([a-zA-Z_][a-zA-Z0-9_]{2,40})`?/gi;
+// 仅匹配大写 SQL 关键字，避免英文口语（如 "import x from react" / "update the config"）误抽为数据表
+const SQL_TABLE_RE = /\b(?:FROM|JOIN|INTO|UPDATE)\s+`?([a-zA-Z_][a-zA-Z0-9_]{2,40})`?/g;
+const SQL_TABLE_STOPWORDS = new Set([
+  "the",
+  "this",
+  "that",
+  "our",
+  "your",
+  "all",
+  "new",
+  "now",
+  "any",
+  "some",
+  "each",
+  "select",
+  "where",
+  "values",
+  "set",
+  "react",
+  "node",
+  "local",
+  "remote",
+  "main",
+  "master",
+  "origin",
+  "default",
+]);
+const MIME_PREFIX_RE = /^(?:application|text|image|audio|video|font|multipart)\//i;
 
 interface CuratedRule {
   re: RegExp;
@@ -86,7 +113,7 @@ const CURATED_ENTITY_RULES: CuratedRule[] = [
   { re: /API\s?网关|网关服务/gi, canonical: "API 网关", kind: "service" },
 
   // ============== 2. 核心功能（feature） ==============
-  { re: /关系图谱|知识图谱|会话图谱|Session\s*Weave/gi, canonical: "会话关系图谱", kind: "feature" },
+  { re: /关系图谱|知识图谱|会话图谱|鲸织|Session\s*Weave/gi, canonical: "会话关系图谱", kind: "feature" },
   { re: /定时任务/g, canonical: "定时任务", kind: "feature" },
   { re: /插件发布|发版/g, canonical: "插件发布", kind: "feature" },
   { re: /\bSwarm\b/gi, canonical: "Swarm 协同", kind: "feature" },
@@ -110,10 +137,15 @@ const CURATED_ENTITY_RULES: CuratedRule[] = [
   { re: /单元测试|集成测试/g, canonical: "自动化测试", kind: "concept" },
 ];
 
+const MAX_CHUNK_CHARS = 4_096;
+const MAX_BODY_CHARS = 32_000;
+
 function stripSystemNoise(text: string): string {
   return text
-    .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, " ")
-    .replace(/<[^>]{1,64}>/g, " ")
+    .slice(0, MAX_CHUNK_CHARS)
+    .replace(/<system-reminder(?:\s[^<>]{0,120})?>[\s\S]*?<\/system-reminder>/gi, " ")
+    .replace(/<system-reminder(?:\s[^<>]{0,120})?>/gi, " ")
+    .replace(/<\/?[a-z][a-z0-9-]*(?:\s[^<>]{0,64})?\/?>/gi, " ")
     .replace(/https?:\/\/\S+/g, " ")
     .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, " ")
     .trim();
@@ -135,8 +167,9 @@ export function extractRuleEntities(
 
   const cleanTitle = stripSystemNoise(input.title);
   const cleanTexts = input.texts.map(stripSystemNoise).filter(Boolean);
-  const bodyJoined = cleanTexts.join("\n");
+  const bodyJoined = cleanTexts.join("\n").slice(0, MAX_BODY_CHARS);
   const titleAndBody = [cleanTitle, bodyJoined].filter(Boolean).join("\n");
+  const titleAndBodyLower = titleAndBody.toLowerCase();
 
   const candidates: RawEntityCandidate[] = [];
   const seen = new Set<string>();
@@ -156,9 +189,10 @@ export function extractRuleEntities(
 
   // 1. 优先命中用户自定义关注词（最高优先级，默认归为核心功能 feature）
   for (const kw of config.customKeywords ?? []) {
+    if (naturalCount >= maxNatural) break;
     const clean = kw.trim();
     if (!clean) continue;
-    if (titleAndBody.toLowerCase().includes(clean.toLowerCase())) {
+    if (titleAndBodyLower.includes(clean.toLowerCase())) {
       pushUnique({
         rawName: clean,
         kind: "feature",
@@ -171,8 +205,9 @@ export function extractRuleEntities(
 
   // 2. 严格三类词表匹配（先标题高置信命中，再用户正文补充）
   for (const source of [cleanTitle, bodyJoined]) {
-    if (!source) continue;
+    if (!source || naturalCount >= maxNatural) break;
     for (const rule of CURATED_ENTITY_RULES) {
+      if (naturalCount >= maxNatural) break;
       rule.re.lastIndex = 0;
       if (rule.re.test(source)) {
         pushUnique({
@@ -188,8 +223,9 @@ export function extractRuleEntities(
 
   // 3. 业务关键驼峰标识符（如 orderId、tenantId、traceId），严格屏蔽系统通用 ID
   for (const source of [cleanTitle, bodyJoined]) {
-    if (!source) continue;
+    if (!source || naturalCount >= maxNatural) break;
     for (const match of source.matchAll(CAMEL_OR_KEY_ID_RE)) {
+      if (naturalCount >= maxNatural) break;
       const token = match[1];
       if (!token) continue;
       if (GENERIC_NOISE_IDENTIFIERS.has(token.toLowerCase())) continue;
@@ -203,11 +239,13 @@ export function extractRuleEntities(
     }
   }
 
-  // 4. 文件路径（始终记入 files 摘要；仅开启 L2 时入图）
-  const rawJoined = [input.title, ...input.texts].join("\n");
+  // 4. 文件路径（扫描已去噪文本，支持相对与绝对路径，排除 URL/MIME）
   const foundFiles = new Set<string>(input.files ?? []);
-  for (const m of rawJoined.matchAll(FILE_PATH_RE)) {
-    if (m[1] && !m[1].startsWith("http")) foundFiles.add(m[1]);
+  for (const m of titleAndBody.matchAll(FILE_PATH_RE)) {
+    const p = m[1];
+    if (!p || p.startsWith("http") || MIME_PREFIX_RE.test(p)) continue;
+    foundFiles.add(p);
+    if (foundFiles.size >= 10) break;
   }
   const files = [...foundFiles].slice(0, 10);
 
@@ -226,7 +264,7 @@ export function extractRuleEntities(
     for (const m of titleAndBody.matchAll(SQL_TABLE_RE)) {
       if (candidates.length >= maxTotal) break;
       const tbl = m[1];
-      if (!tbl || tbl.length < 3) continue;
+      if (!tbl || tbl.length < 3 || SQL_TABLE_STOPWORDS.has(tbl.toLowerCase())) continue;
       pushUnique({
         rawName: tbl,
         kind: "table",

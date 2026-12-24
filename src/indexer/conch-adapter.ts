@@ -1,8 +1,11 @@
 import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import type { EntityRecord, GraphEdge } from "../store/graph-store.js";
+import type { AliasRecord, EntityRecord, GraphEdge } from "../store/graph-store.js";
 import type { SqliteGraphStore } from "../store/sqlite-store.js";
+import type { WeaveSettingsStore } from "../services/settings-store.js";
+import { canonicalizeAgentKey, redactSensitiveTokens } from "../shared/event-text.js";
 import { deterministicEntityId, normalizeAlias } from "./entity-resolver.js";
+import { isEphemeralWorkspacePath } from "./session-sync.js";
 
 const MIN_SUPPORTED_USER_VERSION = 13;
 const KNOWN_BREAKING_VERSIONS = new Set<number>([]);
@@ -84,13 +87,31 @@ function extractHumanTitleFromDshSessionTitle(dshTitle: string | undefined): str
 export class ConchSnapshotAdapter {
   private readonly conchDbPath: string;
   private readonly targetStore: SqliteGraphStore;
+  private readonly settingsStore?: WeaveSettingsStore;
+  private syncing: Promise<ConchSyncResult> | null = null;
 
-  constructor(conchDbPath: string, targetStore: SqliteGraphStore) {
+  constructor(
+    conchDbPath: string,
+    targetStore: SqliteGraphStore,
+    settingsStore?: WeaveSettingsStore,
+  ) {
     this.conchDbPath = conchDbPath;
     this.targetStore = targetStore;
+    this.settingsStore = settingsStore;
   }
 
-  async syncOnce(): Promise<ConchSyncResult> {
+  async syncOnce(opts?: { force?: boolean }): Promise<ConchSyncResult> {
+    if (this.syncing) return this.syncing;
+    const run = this.doSyncOnce(Boolean(opts?.force));
+    this.syncing = run;
+    try {
+      return await run;
+    } finally {
+      if (this.syncing === run) this.syncing = null;
+    }
+  }
+
+  private async doSyncOnce(force: boolean): Promise<ConchSyncResult> {
     if (!existsSync(this.conchDbPath)) {
       const detail = `Conch SQLite not found at ${this.conchDbPath}`;
       this.targetStore.setSyncState("conch_sqlite", {}, false, detail);
@@ -98,9 +119,14 @@ export class ConchSnapshotAdapter {
     }
 
     let db: DatabaseSync | null = null;
+    let inReadTx = false;
     try {
       db = new DatabaseSync(this.conchDbPath, { readOnly: true });
       db.exec("PRAGMA busy_timeout = 5000;");
+
+      // 用短只读事务保证 WAL 下 6 张表读取来自同一个一致性快照
+      db.exec("BEGIN DEFERRED");
+      inReadTx = true;
 
       const uvRow = db.prepare("PRAGMA user_version").get() as { user_version: number } | undefined;
       const userVersion = uvRow?.user_version ?? 0;
@@ -138,9 +164,46 @@ export class ConchSnapshotAdapter {
         }
       }
 
-      // 短事务读取白名单列（不读 relay_message.content 与 relay_bridge_event.body）
+      // 轻量指纹短路：Conch 无任何变更时跳过写 graph.db（避免 60s 定时无谓写事务）
+      const fpRow = db
+        .prepare(`
+          SELECT
+            (SELECT COUNT(*) FROM relay_bridge) AS br_cnt,
+            (SELECT COALESCE(GROUP_CONCAT(id || ':' || COALESCE(dsh_session_id, '') || ':' || muted), '')
+             FROM (SELECT id, dsh_session_id, muted FROM relay_bridge ORDER BY id ASC)) AS br_sig,
+            (SELECT COUNT(*) FROM relay_subscription) AS sub_cnt,
+            (SELECT COALESCE(MAX(updated_at), 0) FROM relay_subscription) AS sub_max,
+            (SELECT COUNT(*) FROM relay_bridge_batch) AS batch_cnt,
+            (SELECT COALESCE(MAX(created_at), 0) FROM relay_bridge_batch) AS batch_max,
+            (SELECT COUNT(*) FROM relay_targeted_notification) AS tn_cnt,
+            (SELECT COALESCE(MAX(created_at), 0) FROM relay_targeted_notification) AS tn_max
+        `)
+        .get() as Record<string, unknown>;
+      const maxSeqRow = existingTables.has("relay_bridge_event")
+        ? (db.prepare("SELECT COALESCE(MAX(seq), 0) AS s FROM relay_bridge_event").get() as { s: number })
+        : { s: 0 };
+      const optOutSig = (this.settingsStore?.get().optOutWorkspaces ?? []).join("|");
+      const fingerprint = `${userVersion}|${maxSeqRow.s}|${fpRow.br_cnt}|${fpRow.br_sig}|${fpRow.sub_cnt}|${fpRow.sub_max}|${fpRow.batch_cnt}|${fpRow.batch_max}|${fpRow.tn_cnt}|${fpRow.tn_max}|${optOutSig}`;
+      const prevSync = this.targetStore.getSyncState("conch_sqlite");
+      if (!force && prevSync?.schemaOk && prevSync.cursor?.fingerprint === fingerprint) {
+        db.exec("COMMIT");
+        inReadTx = false;
+        db.close();
+        db = null;
+        return {
+          ok: true,
+          skipped: true,
+          userVersion,
+          syncedEntities: 0,
+          syncedEdges: 0,
+          markedSourceGone: 0,
+          detail: `Unchanged v${userVersion} (event seq=${maxSeqRow.s})`,
+        };
+      }
+
+      // 短事务读取白名单列（不读 relay_message.content 与 relay_bridge_event.body），确定性排序防新旧互盖
       const bridges = db
-        .prepare("SELECT id, agent, external_session_id, dsh_session_id, muted FROM relay_bridge")
+        .prepare("SELECT id, agent, external_session_id, dsh_session_id, muted FROM relay_bridge ORDER BY id ASC")
         .all() as Array<{
         id: string;
         agent: string;
@@ -154,6 +217,7 @@ export class ConchSnapshotAdapter {
           SELECT id, agent, external_session_id, external_session_title, external_cwd,
                  dsh_session_id, status, topic, updated_at
           FROM relay_subscription
+          ORDER BY updated_at ASC, CASE WHEN status = 'active' THEN 1 ELSE 0 END ASC, id ASC
         `)
         .all() as Array<{
         id: string;
@@ -168,7 +232,9 @@ export class ConchSnapshotAdapter {
       }>;
 
       const batches = db
-        .prepare("SELECT id, bridge_id, dsh_session_id, state, created_at FROM relay_bridge_batch")
+        .prepare(
+          "SELECT id, bridge_id, dsh_session_id, state, created_at FROM relay_bridge_batch ORDER BY created_at ASC, id ASC",
+        )
         .all() as Array<{
         id: string;
         bridge_id: string;
@@ -181,6 +247,7 @@ export class ConchSnapshotAdapter {
         .prepare(`
           SELECT request_id, agent, external_session_id, dsh_session_id, state, created_at
           FROM relay_targeted_notification
+          ORDER BY created_at ASC, request_id ASC
         `)
         .all() as Array<{
         request_id: string;
@@ -191,10 +258,6 @@ export class ConchSnapshotAdapter {
         created_at: number;
       }>;
 
-      const maxSeqRow = existingTables.has("relay_bridge_event")
-        ? (db.prepare("SELECT COALESCE(MAX(seq), 0) AS s FROM relay_bridge_event").get() as { s: number })
-        : { s: 0 };
-
       const doubaoTitles = new Map<string, string>();
       if (existingTables.has("relay_doubao_session")) {
         try {
@@ -203,7 +266,7 @@ export class ConchSnapshotAdapter {
             .all() as Array<{ conversation_id: string; title: string }>;
           for (const dr of dRows) {
             if (dr.conversation_id && dr.title?.trim()) {
-              doubaoTitles.set(dr.conversation_id, dr.title.trim());
+              doubaoTitles.set(dr.conversation_id, redactSensitiveTokens(dr.title.trim()));
             }
           }
         } catch {
@@ -211,46 +274,74 @@ export class ConchSnapshotAdapter {
         }
       }
 
-      // 立即释放只读连接，绝不长时间占用 WAL checkpoint
+      // 立即结束只读事务并释放连接，绝不长时间占用 WAL checkpoint
+      db.exec("COMMIT");
+      inReadTx = false;
       db.close();
       db = null;
 
-      // 预加载关联 DSH 会话标题，用于在 relay_subscription 缺省时还原 Conch 已同步的真实外部会话名称（如 Claude-支付网关重构-通知 -> 支付网关重构）
+      // 严守隐私排除名单：排除 opt_out / deleted 的 DSH 会话以及被排除/临时的 external_cwd
+      const excludedDshIds = this.targetStore.getExcludedSessionIds();
+      const isExcludedCwd = (cwd?: string | null): boolean => {
+        if (!cwd?.trim()) return false;
+        if (isEphemeralWorkspacePath(cwd)) return true;
+        return Boolean(this.settingsStore?.isOptOut(cwd));
+      };
+      const isExcludedDshSession = (dshSid?: string | null): boolean => {
+        if (!dshSid) return false;
+        return excludedDshIds.has(dshSid);
+      };
+
       const linkedDshIds = [
         ...new Set([
-          ...bridges.map((b) => b.dsh_session_id).filter((x): x is string => Boolean(x)),
-          ...subscriptions.map((s) => s.dsh_session_id).filter((x): x is string => Boolean(x)),
-          ...targeted.map((t) => t.dsh_session_id).filter((x): x is string => Boolean(x)),
+          ...bridges
+            .map((b) => b.dsh_session_id)
+            .filter((x): x is string => typeof x === "string" && x.length > 0 && !excludedDshIds.has(x)),
+          ...subscriptions
+            .map((s) => s.dsh_session_id)
+            .filter((x): x is string => typeof x === "string" && x.length > 0 && !excludedDshIds.has(x)),
+          ...targeted
+            .map((t) => t.dsh_session_id)
+            .filter((x): x is string => typeof x === "string" && x.length > 0 && !excludedDshIds.has(x)),
         ]),
       ];
       const dshSummaryMap = this.targetStore.getSessionSummaries(linkedDshIds);
       const inferredTitleByExt = new Map<string, string>();
       for (const br of bridges) {
-        if (!br.dsh_session_id) continue;
+        if (!br.dsh_session_id || isExcludedDshSession(br.dsh_session_id)) continue;
         const sum = dshSummaryMap[br.dsh_session_id];
         const parsed = extractHumanTitleFromDshSessionTitle(sum?.title);
         if (parsed) {
-          inferredTitleByExt.set(`${br.agent.trim().toLowerCase()}:${br.external_session_id}`, parsed);
+          const agentKey = canonicalizeAgentKey(br.agent);
+          inferredTitleByExt.set(`${agentKey}:${br.external_session_id}`, redactSensitiveTokens(parsed));
         }
       }
 
-      // 在内存中整理 external_session 实体与有向边（统一使用正式 Agent 名称与真实外部会话标题）
+      // 在内存中整理 external_session 实体、别名与有向边
       const now = Date.now();
       const entitiesMap = new Map<string, EntityRecord>();
+      const aliasesMap = new Map<string, AliasRecord>();
       const edgesMap = new Map<string, GraphEdge>();
       const bridgeById = new Map(bridges.map((b) => [b.id, b]));
+      const blockedExtKeys = new Set<string>();
+      for (const sub of subscriptions) {
+        if (isExcludedCwd(sub.external_cwd)) {
+          blockedExtKeys.add(`${canonicalizeAgentKey(sub.agent)}:${sub.external_session_id}`);
+        }
+      }
 
       const ensureExternalEntity = (
         agent: string,
         extId: string,
         extra?: { title?: string | null; cwd?: string | null; topic?: string | null },
-      ): string => {
-        const agentNorm = agent.trim().toLowerCase();
+      ): string | null => {
+        const agentNorm = canonicalizeAgentKey(agent);
+        if (blockedExtKeys.has(`${agentNorm}:${extId}`) || isExcludedCwd(extra?.cwd)) return null;
         const agentDisplayName = formalAgentDisplayName(agentNorm);
         const aliasNorm = normalizeAlias(`${agentNorm}:${extId}`, "identifier");
         const entId = deterministicEntityId("", "identifier", aliasNorm);
         const existing = entitiesMap.get(entId);
-        const rawSubTitle = extra?.title?.trim();
+        const rawSubTitle = extra?.title?.trim() ? redactSensitiveTokens(extra.title.trim()) : undefined;
         const validSubTitle =
           rawSubTitle && !UUID_RE.test(rawSubTitle) && !/^[0-9a-f]{8}-[0-9a-f]{4}/i.test(rawSubTitle)
             ? rawSubTitle
@@ -266,6 +357,7 @@ export class ConchSnapshotAdapter {
           inferredFromDsh ||
           (hasNamedExisting ? existing!.canonicalName : undefined) ||
           fallbackTitle;
+        const cleanTopic = extra?.topic?.trim() ? redactSensitiveTokens(extra.topic.trim()) : undefined;
         const meta: Record<string, unknown> = {
           ...(existing?.metadata ?? {}),
           agent: agentNorm,
@@ -277,7 +369,7 @@ export class ConchSnapshotAdapter {
           meta.externalSessionTitle = validSubTitle || doubaoTitle || inferredFromDsh;
         }
         if (extra?.cwd) meta.externalCwd = extra.cwd;
-        if (extra?.topic) meta.topic = extra.topic;
+        if (cleanTopic) meta.topic = cleanTopic;
 
         entitiesMap.set(entId, {
           id: entId,
@@ -290,6 +382,27 @@ export class ConchSnapshotAdapter {
           metadata: meta,
           updatedAt: now,
         });
+        aliasesMap.set(`id:${aliasNorm}`, {
+          scopeKey: "",
+          kindFamily: "identifier",
+          aliasNorm,
+          entityId: entId,
+          rawAlias: `${agentNorm}:${extId}`,
+          createdAt: now,
+        });
+        if (!title.startsWith("会话 ")) {
+          const titleNorm = normalizeAlias(title, "identifier");
+          if (titleNorm) {
+            aliasesMap.set(`title:${titleNorm}`, {
+              scopeKey: "",
+              kindFamily: "identifier",
+              aliasNorm: titleNorm,
+              entityId: entId,
+              rawAlias: title,
+              createdAt: now,
+            });
+          }
+        }
         return entId;
       };
 
@@ -300,11 +413,13 @@ export class ConchSnapshotAdapter {
 
       // 1) relay_subscription：先补充 external_session_title / external_cwd，再建 conch_subscription 边
       for (const sub of subscriptions) {
+        if (isExcludedDshSession(sub.dsh_session_id)) continue;
         const entId = ensureExternalEntity(sub.agent, sub.external_session_id, {
           title: sub.external_session_title,
           cwd: sub.external_cwd,
           topic: sub.topic,
         });
+        if (!entId) continue;
         if (sub.dsh_session_id) {
           addEdge({
             id: `conch:sub:${sub.id}`,
@@ -315,7 +430,10 @@ export class ConchSnapshotAdapter {
             relation: "conch_subscription",
             provenance: "conch",
             confidence: sub.status === "active" ? 0.95 : 0.75,
-            metadata: { status: sub.status, topic: sub.topic ?? "" },
+            metadata: {
+              status: sub.status,
+              topic: sub.topic ? redactSensitiveTokens(sub.topic) : "",
+            },
             updatedAt: sub.updated_at || now,
           });
         }
@@ -324,7 +442,9 @@ export class ConchSnapshotAdapter {
       // 2) relay_bridge：时态路由边（现状指针，confidence 略低于精确事件边）
       const activeRouteKeys = new Set<string>();
       for (const br of bridges) {
+        if (isExcludedDshSession(br.dsh_session_id)) continue;
         const entId = ensureExternalEntity(br.agent, br.external_session_id);
+        if (!entId) continue;
         if (br.dsh_session_id) {
           const edge: GraphEdge = {
             id: `conch:route:${br.id}:${br.dsh_session_id}`,
@@ -347,10 +467,11 @@ export class ConchSnapshotAdapter {
 
       // 3) relay_bridge_batch：历史投递归属证据（解决 bridge 改绑后找不到旧接收会话的问题）
       for (const batch of batches) {
-        if (!batch.dsh_session_id) continue;
+        if (!batch.dsh_session_id || isExcludedDshSession(batch.dsh_session_id)) continue;
         const br = bridgeById.get(batch.bridge_id);
         if (!br) continue;
         const entId = ensureExternalEntity(br.agent, br.external_session_id);
+        if (!entId) continue;
         addEdge({
           id: `conch:batch:${batch.dsh_session_id}:${entId}`,
           srcType: "session",
@@ -367,8 +488,9 @@ export class ConchSnapshotAdapter {
 
       // 4) relay_targeted_notification：定向通知精确归属
       for (const tn of targeted) {
-        if (!tn.dsh_session_id) continue;
+        if (!tn.dsh_session_id || isExcludedDshSession(tn.dsh_session_id)) continue;
         const entId = ensureExternalEntity(tn.agent, tn.external_session_id);
+        if (!entId) continue;
         addEdge({
           id: `conch:targeted:${tn.dsh_session_id}:${entId}`,
           srcType: "session",
@@ -385,8 +507,9 @@ export class ConchSnapshotAdapter {
 
       // 写回目标 graph.db（同时对旧的已改绑 conch_route 打 valid_to 时态结束标记）
       const entities = [...entitiesMap.values()];
+      const aliases = [...aliasesMap.values()];
       const edges = [...edgesMap.values()];
-      await this.targetStore.applyMutations({ entities, edges });
+      await this.targetStore.applyMutations({ entities, aliases, edges });
 
       // 标记已失效/被清理的旧 Conch 路由边（保留历史事实，不物理删除）
       const markedSourceGone = await this.markStaleConchRoutes(activeRouteKeys, now);
@@ -394,7 +517,7 @@ export class ConchSnapshotAdapter {
       const detail = `Synced v${userVersion}: ${entities.length} external sessions, ${edges.length} edges (event seq=${maxSeqRow.s})`;
       this.targetStore.setSyncState(
         "conch_sqlite",
-        { userVersion, maxEventSeq: maxSeqRow.s, bridgeCount: bridges.length },
+        { userVersion, maxEventSeq: maxSeqRow.s, bridgeCount: bridges.length, fingerprint },
         true,
         detail,
       );
@@ -409,10 +532,21 @@ export class ConchSnapshotAdapter {
       };
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
-      this.targetStore.setSyncState("conch_sqlite", {}, false, detail);
+      try {
+        this.targetStore.setSyncState("conch_sqlite", {}, false, detail);
+      } catch {
+        // Ignore if store closed during teardown
+      }
       return { ok: false, syncedEntities: 0, syncedEdges: 0, markedSourceGone: 0, detail };
     } finally {
       if (db) {
+        if (inReadTx) {
+          try {
+            db.exec("ROLLBACK");
+          } catch {
+            // Ignore rollback error
+          }
+        }
         try {
           db.close();
         } catch {
