@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { DshSessionEventLike, DshSessionQueryLike } from "../indexer/session-sync.js";
 import { extractSessionEventMessage, redactSensitiveTokens } from "../shared/event-text.js";
+import { inspectCwdGitInfo } from "../shared/git-context.js";
 import { clampInt } from "../shared/rpc-protocol.js";
 import type { SqliteGraphStore } from "../store/sqlite-store.js";
 import type { WeaveSettingsStore } from "./settings-store.js";
@@ -154,6 +155,14 @@ export async function buildL1ReferenceContextMessage(params: {
 
     const lines: string[] = [`### ${idx + 1}. ${title}`];
     lines.push(`- sessionId: \`${safeSid}\`${ws ? ` · 工作区: \`${ws}\`` : ""}`);
+    const refMeta = store.getSessionMeta(ref.sessionId);
+    const gitInfo = inspectCwdGitInfo(refMeta?.cwd || sum?.workspaceId);
+    if (gitInfo?.branch || gitInfo?.worktreeName) {
+      const gitParts: string[] = [];
+      if (gitInfo.branch) gitParts.push(`分支 \`${sanitizeInlineMeta(gitInfo.branch)}\``);
+      if (gitInfo.worktreeName) gitParts.push(`Worktree \`${sanitizeInlineMeta(gitInfo.worktreeName)}\``);
+      lines.push(`- Git: ${gitParts.join(" · ")}`);
+    }
     if (mode === "full") {
       lines.push(`- 加载模式: 全文快照（原生对话快照将随本轮一并提供）`);
     } else if (hasReadTool) {

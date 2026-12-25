@@ -19,7 +19,13 @@ import {
   openSessionSafely,
   resolveActiveSessionId,
 } from "./client/host-dom-adapter.js";
-import { detectMacPlatform, getPlatformShortcuts } from "./client/platform.js";
+import {
+  detectChineseLocale,
+  detectMacPlatform,
+  getBrandNames,
+  getPlatformShortcuts,
+  type BrandNames,
+} from "./client/platform.js";
 import { ensureWeaveStyles } from "./client/styles.js";
 import {
   createOverlayController,
@@ -35,6 +41,25 @@ interface ObservableLike<T> {
   subscribe(listener: () => void): () => void;
 }
 
+interface DshLocaleServiceLike {
+  register?(namespace: string, dictionaries: Record<string, Record<string, string>>): (() => void) | void;
+  bind?(namespace: string): (key: string) => string;
+}
+
+interface DshCommandUiServiceLike {
+  register?(contribution: {
+    name: string;
+    label?(): string;
+    description?(): string;
+    icon?: React.ComponentType<{ size?: number; className?: string }>;
+    available(session?: { sessionId?: string }): boolean;
+    ui: {
+      kind: "action";
+      run(session?: { sessionId?: string }): void;
+    };
+  }): (() => void) | void;
+}
+
 interface ClientContextLike {
   slots: {
     inject(slotName: string, callback: () => () => void): () => void;
@@ -46,12 +71,15 @@ interface ClientContextLike {
         order?: number;
         label?: (() => string) | string;
         icon?: string;
+        locale?: string;
         inject?: (sessionId?: string) => Record<string, unknown>;
       },
       component: React.ComponentType<any>,
     ): () => void;
   };
   connection?: { rpc?: DshRpcClient };
+  locale?: DshLocaleServiceLike;
+  commandUi?: DshCommandUiServiceLike;
   uiWorkspace?: { openSession?(sessionId: string): void };
   sessions?: {
     list?: ObservableLike<{
@@ -63,6 +91,8 @@ interface ClientContextLike {
     panelInfo?: ObservableLike<{ activePanelId: string | null }>;
   };
   get?(name: string): unknown;
+  on?(event: string, listener: (...args: unknown[]) => void): () => void;
+  inject?(services: string[], callback: (scope: ClientContextLike) => void): void;
   effect?(cb: () => void | (() => void)): void;
 }
 
@@ -752,6 +782,7 @@ function MenuCheckIcon() {
  */
 function WeaveViewOptionsMenuInjector(props: {
   sidebarPrefs: ReturnType<typeof createSidebarPrefsStore>;
+  getBrand: () => BrandNames;
 }) {
   const prefs = React.useSyncExternalStore(
     props.sidebarPrefs.subscribe,
@@ -792,7 +823,7 @@ function WeaveViewOptionsMenuInjector(props: {
         "div",
         { className: "sw-vopt-label" },
         React.createElement("span", null, "显示增强"),
-        React.createElement("span", { className: "sw-vopt-badge" }, "鲸织"),
+        React.createElement("span", { className: "sw-vopt-badge" }, props.getBrand().shortName),
       ),
       React.createElement(
         "button",
@@ -850,6 +881,7 @@ function WeaveSessionContextMenuSection(props: {
   rpc?: DshRpcClient;
   tagEditor: ReturnType<typeof createTagEditorController>;
   hoverCache: ReturnType<typeof createHoverMetaCache>;
+  getBrand: () => BrandNames;
   closeContextMenu?: () => void;
   notifyContextMenu?: (text: string, success?: boolean) => void;
 }) {
@@ -895,7 +927,7 @@ function WeaveSessionContextMenuSection(props: {
       "div",
       { className: "sw-vopt-label" },
       React.createElement("span", null, "会话增强"),
-      React.createElement("span", { className: "sw-vopt-badge" }, "鲸织"),
+      React.createElement("span", { className: "sw-vopt-badge" }, props.getBrand().shortName),
     ),
     React.createElement(
       "button",
@@ -944,7 +976,16 @@ function WeaveHoverSection(props: {
 
   if (!prefs.showHoverSummary) return null;
   const meta = props.hoverCache.get(props.sessionId);
-  if (!meta || (!meta.summary && meta.tags.length === 0 && !(meta.agents?.length))) return null;
+  if (
+    !meta ||
+    (!meta.summary &&
+      meta.tags.length === 0 &&
+      !(meta.agents?.length) &&
+      !meta.gitBranch &&
+      !meta.gitWorktree)
+  ) {
+    return null;
+  }
 
   const showHoverDecision =
     Boolean(meta.decision?.trim()) &&
@@ -954,6 +995,36 @@ function WeaveHoverSection(props: {
   return React.createElement(
     "div",
     { className: "sw-hover-box" },
+    meta.gitWorktree || meta.gitBranch
+      ? React.createElement(
+          "div",
+          { className: "sw-tags" },
+          meta.gitWorktree
+            ? React.createElement(
+                "span",
+                { className: "sw-tag sw-mono", title: `Worktree：${meta.gitWorktree}` },
+                React.createElement(
+                  "span",
+                  { className: "sw-chip-k", style: { color: "var(--sw-feature)" } },
+                  "WT",
+                ),
+                React.createElement("span", { className: "sw-chip-v" }, meta.gitWorktree),
+              )
+            : null,
+          meta.gitBranch
+            ? React.createElement(
+                "span",
+                { className: "sw-tag sw-mono", title: `Git 分支：${meta.gitBranch}` },
+                React.createElement(
+                  "span",
+                  { className: "sw-chip-k", style: { color: "var(--sw-service)" } },
+                  "分支",
+                ),
+                React.createElement("span", { className: "sw-chip-v" }, meta.gitBranch),
+              )
+            : null,
+        )
+      : null,
     meta.summary
       ? React.createElement(
           "div",
@@ -1012,16 +1083,20 @@ function WeaveRowActionButton(props: {
   workspaceId?: string;
   controller: OverlayController;
   composerBridge: ComposerBridge;
+  getBrand: () => BrandNames;
   getActiveSessionId: () => string | undefined;
 }) {
   const openShortcut = getPlatformShortcuts(detectMacPlatform()).openOverlay;
+  const brand = props.getBrand();
   return React.createElement(
     "button",
     {
       type: "button",
       className: "sw-row-action-btn",
-      title: `在鲸织中查看关联 (${openShortcut})`,
-      "aria-label": "在鲸织中查看关联",
+      title: brand.isZh
+        ? `在${brand.shortName}中查看关联 (${openShortcut})`
+        : `Inspect relations in ${brand.shortName} (${openShortcut})`,
+      "aria-label": brand.isZh ? `在${brand.shortName}中查看关联` : `Inspect relations in ${brand.shortName}`,
       onClick: (e: React.MouseEvent) => {
         e.stopPropagation();
         const activeSid = props.getActiveSessionId();
@@ -1062,6 +1137,7 @@ function WeaveInputLeftButton(props: {
   controller: OverlayController;
   composerBridge: ComposerBridge;
   composerRefs: ComposerRefsStore;
+  getBrand: () => BrandNames;
 }) {
   const sid = props.sessionId ?? props.session?.sessionId ?? "";
   const btnRef = React.useRef<HTMLButtonElement | null>(null);
@@ -1120,7 +1196,7 @@ function WeaveInputLeftButton(props: {
                 {
                   key: ref.sessionId,
                   className: "sw-ref-card",
-                  title: `${ref.label}${ref.workspaceName ? ` · ${ref.workspaceName}` : ""}（点击在鲸织中查看）`,
+                  title: `${ref.label}${ref.workspaceName ? ` · ${ref.workspaceName}` : ""}（点击在${props.getBrand().shortName}中查看）`,
                   onClick: (e: React.MouseEvent) => {
                     e.stopPropagation();
                     props.controller.open({
@@ -1186,6 +1262,7 @@ function WeaveInputLeftButton(props: {
       : null;
 
   const openShortcut = getPlatformShortcuts(detectMacPlatform()).openOverlay;
+  const brand = props.getBrand();
   return React.createElement(
     React.Fragment,
     null,
@@ -1195,8 +1272,10 @@ function WeaveInputLeftButton(props: {
         ref: btnRef,
         type: "button",
         className: "sw-icon-btn",
-        title: `打开鲸织（Session Weave）关联并引用历史会话 (${openShortcut})`,
-        "aria-label": "打开鲸织（Session Weave）",
+        title: brand.isZh
+          ? `打开${brand.fullName} 关联并引用历史会话 (${openShortcut})`
+          : `Open ${brand.fullName} to browse & reference past sessions (${openShortcut})`,
+        "aria-label": brand.isZh ? `打开${brand.fullName}` : `Open ${brand.fullName}`,
         onClick: () =>
           props.controller.open({
             view: "graph",
@@ -1245,6 +1324,36 @@ export function apply(ctx: ClientContextLike): void {
   const tagEditor = createTagEditorController();
   const composerBridge = createComposerBridge();
   const composerRefs = createComposerRefsStore(rpc);
+
+  // 接入 DSH 宿主 locale 服务（可选，不存在时自动回落 html[lang] / navigator.language）
+  const LOCALE_NS = "session-weave";
+  let translateLocale: ((key: string) => string) | undefined;
+  try {
+    const localeSvc = (ctx.locale ?? ctx.get?.("locale")) as DshLocaleServiceLike | undefined;
+    if (localeSvc && typeof localeSvc.register === "function" && typeof localeSvc.bind === "function") {
+      const disposeLocale = localeSvc.register(LOCALE_NS, {
+        zh: { "locale.id": "zh", brand: "鲸织", fullBrand: "鲸织 · Session Weave" },
+        en: { "locale.id": "en", brand: "Session Weave", fullBrand: "Session Weave" },
+      });
+      if (typeof disposeLocale === "function") {
+        ctx.effect?.(() => disposeLocale);
+      }
+      translateLocale = localeSvc.bind(LOCALE_NS);
+    }
+  } catch {
+    translateLocale = undefined;
+  }
+
+  const getBrand = (): BrandNames => {
+    let hint: string | undefined;
+    try {
+      const resolved = translateLocale?.("locale.id");
+      if (resolved && resolved !== "locale.id") hint = resolved;
+    } catch {
+      hint = undefined;
+    }
+    return getBrandNames(detectChineseLocale(hint));
+  };
 
   // 启动时从后端设置同步侧栏增强开关（会话标签 / 悬停 AI 摘要）
   void callWeaveRpc<{ settings?: { showSidebarTags?: boolean; showHoverSummary?: boolean } }>(
@@ -1301,6 +1410,7 @@ export function apply(ctx: ClientContextLike): void {
         inject: () => ({
           controller,
           composerBridge,
+          getBrand,
           getActiveSessionId: () => resolveActiveSessionId(ctx, composerBridge),
         }),
       },
@@ -1320,6 +1430,7 @@ export function apply(ctx: ClientContextLike): void {
           controller,
           composerBridge,
           composerRefs,
+          getBrand,
         }),
       },
       WeaveInputLeftButton,
@@ -1340,6 +1451,7 @@ export function apply(ctx: ClientContextLike): void {
           composerRefs,
           tagEditor,
           embedded: true,
+          getBrand,
           getActiveSessionId: () => resolveActiveSessionId(ctx, composerBridge),
           isSessionArchived: (id: string) => isSessionArchivedInHost(ctx, id),
           openSession: (id: string) => openSessionSafely(ctx, id),
@@ -1369,7 +1481,7 @@ export function apply(ctx: ClientContextLike): void {
         name: "sidebar.panellist",
         id: PANEL_ID,
         order: 65,
-        label: () => "鲸织",
+        label: () => getBrand().shortName,
       },
       WeavePanelNavIcon,
     ),
@@ -1398,6 +1510,7 @@ export function apply(ctx: ClientContextLike): void {
           rpc,
           tagEditor,
           hoverCache,
+          getBrand,
           closeContextMenu: () => contextMenusSvc?.close?.(),
           notifyContextMenu: (text: string, success?: boolean) =>
             contextMenusSvc?.notify?.(text, success),
@@ -1422,6 +1535,7 @@ export function apply(ctx: ClientContextLike): void {
           sidebarPrefs,
           tagEditor,
           hoverCache,
+          getBrand,
           getActiveSessionId: () => resolveActiveSessionId(ctx, composerBridge),
           isSessionArchived: (id: string) => isSessionArchivedInHost(ctx, id),
           openSession: (id: string) => openSessionSafely(ctx, id),
@@ -1449,6 +1563,7 @@ export function apply(ctx: ClientContextLike): void {
           }),
           React.createElement(WeaveViewOptionsMenuInjector, {
             sidebarPrefs: overlayProps.sidebarPrefs,
+            getBrand,
           }),
           React.createElement(WeaveTagEditorPopover, {
             rpc: overlayProps.rpc,
@@ -1476,10 +1591,14 @@ export function apply(ctx: ClientContextLike): void {
         name: "settings.section",
         id: "session-weave",
         order: 45,
-        label: () => "鲸织",
+        label: () => getBrand().shortName,
         inject: () => ({
           rpc,
-          onCacheInvalidate: () => hoverCache.invalidateAll(),
+          getBrand,
+          onCacheInvalidate: () => {
+            hoverCache.invalidateAll();
+            tagEditor.notifyMutated();
+          },
           onSidebarTagsChange: (show: boolean) => sidebarPrefs.setShowSidebarTags(show),
           onHoverSummaryChange: (show: boolean) => sidebarPrefs.setShowHoverSummary(show),
         }),
@@ -1537,6 +1656,77 @@ export function apply(ctx: ClientContextLike): void {
   if (shortcutDisposer) {
     const dispose = shortcutDisposer;
     ctx.effect?.(() => dispose);
+  }
+
+  // 8. 注册斜杠命令 `/weave`（客户端 Action：打开鲸织浮窗，不发气泡、不耗 token，草稿含附件也可触发）
+  const registerWeaveSlashAction = (cmdUi: DshCommandUiServiceLike | undefined): (() => void) | undefined => {
+    if (!cmdUi || typeof cmdUi.register !== "function") return undefined;
+    try {
+      const dispose = cmdUi.register({
+        name: "weave",
+        label: () => getBrand().shortName,
+        description: () =>
+          getBrand().isZh
+            ? "打开鲸织关系网，检索并引用历史会话"
+            : "Open Session Weave graph to search & reference past sessions",
+        icon: (iconProps: { size?: number; className?: string }) =>
+          React.createElement(GraphIconSvg, { size: iconProps?.size ?? 16 }),
+        available: () => true,
+        ui: {
+          kind: "action",
+          run(session?: { sessionId?: string }) {
+            const sid = session?.sessionId?.trim() || resolveActiveSessionId(ctx, composerBridge);
+            const active = composerBridge.get(sid);
+            controller.open({
+              view: "graph",
+              focusMode: sid ? "ego" : "overview",
+              activeSessionId: sid,
+              seedSessionId: sid,
+              workspaceId: active?.workspaceId,
+              inputActions: active?.inputActions,
+            });
+          },
+        },
+      });
+      return typeof dispose === "function" ? dispose : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+
+  try {
+    if (typeof ctx.inject === "function") {
+      ctx.inject(["commandUi"], (scope) => {
+        const off = registerWeaveSlashAction(
+          (scope.commandUi ?? scope.get?.("commandUi")) as DshCommandUiServiceLike | undefined,
+        );
+        if (off) scope.effect?.(() => off);
+      });
+    } else {
+      const off = registerWeaveSlashAction(
+        (ctx.commandUi ?? ctx.get?.("commandUi")) as DshCommandUiServiceLike | undefined,
+      );
+      if (off) ctx.effect?.(() => off);
+    }
+  } catch {
+    // commandUi 不可用时不影响其余入口
+  }
+
+  // 监听宿主的 `/weave-summary` 执行完成事件，即时刷新侧栏悬停摘要与检查器
+  try {
+    if (typeof ctx.on === "function") {
+      const offExec = ctx.on("command/executed", (sessionId, cmdName) => {
+        if (cmdName === "weave-summary") {
+          const sid = typeof sessionId === "string" ? sessionId.trim() : "";
+          if (sid) hoverCache.invalidate(sid);
+          else hoverCache.invalidateAll();
+          tagEditor.notifyMutated();
+        }
+      });
+      if (typeof offExec === "function") ctx.effect?.(() => offExec);
+    }
+  } catch {
+    // Ignore if command/executed event is unavailable
   }
 }
 

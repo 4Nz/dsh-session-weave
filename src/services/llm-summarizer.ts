@@ -576,8 +576,8 @@ export class LlmSessionSummarizer {
     const recentTurns = opts?.recentTurns ?? this.getRecentTurns();
     const { transcript, turnsUsed } = buildRecentTurnsTranscript(title, events, recentTurns);
 
-    // 读盘失败或既无对话轮次又无既有摘要时绝不调用模型写幻觉缓存
-    if (turnsUsed === 0 && (readFailed || !existingSum?.summary?.trim())) {
+    // 读盘失败或当前会话没有任何对话消息时，底层直接拦截，绝不调用模型写幻觉摘要
+    if (turnsUsed === 0) {
       return {
         ok: false,
         sessionId,
@@ -586,7 +586,7 @@ export class LlmSessionSummarizer {
         model: `${route.provider}/${route.model}`,
         cached: false,
         turnsUsed: 0,
-        reason: readFailed ? "读取会话事件失败，跳过本次摘要" : "会话暂无可概括的对话内容",
+        reason: readFailed ? "读取会话事件失败，跳过本次摘要" : "当前会话暂无对话消息，无法生成摘要",
       };
     }
 

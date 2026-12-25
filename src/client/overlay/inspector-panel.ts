@@ -106,6 +106,11 @@ export function OverlayInspectorPanel(props: OverlayInspectorPanelProps): React.
   const effectiveIdentifiers = (activeDetail?.identifiers ?? []).slice(0, MAX_INSPECTOR_ITEMS);
   const effectiveAgents = (activeDetail?.agents ?? []).slice(0, MAX_INSPECTOR_ITEMS);
   const effectiveLineage = (activeDetail?.lineage ?? []).slice(0, MAX_INSPECTOR_ITEMS);
+  const effectiveGit = activeDetail?.git;
+  const effectiveGitBranches = (effectiveGit?.branches ?? []).slice(0, MAX_INSPECTOR_ITEMS);
+  const hasGitSection = Boolean(
+    effectiveGit && (effectiveGit.worktree || effectiveGitBranches.length > 0 || effectiveGit.branch),
+  );
   const relTime = formatRelativeTime(activeDetail?.updatedAt);
 
   return React.createElement(
@@ -303,6 +308,61 @@ export function OverlayInspectorPanel(props: OverlayInspectorPanelProps): React.
                               { style: { fontSize: 12, color: "var(--sw-muted)" } },
                               "暂无标签，点右上角「+ 管理」添加。",
                             ),
+                      )
+                    : null,
+                  // Git 分支与 Worktree（工作目录 .git 探测 + 会话历史涉及分支，去重 ≤ 5）
+                  hasGitSection && effectiveGit
+                    ? React.createElement(
+                        "div",
+                        { className: "sw-inspector-sec" },
+                        React.createElement(
+                          "div",
+                          { className: "sw-inspector-label" },
+                          "Git 与 Worktree",
+                        ),
+                        React.createElement(
+                          "div",
+                          { className: "sw-tags" },
+                          effectiveGit.worktree
+                            ? React.createElement(
+                                "span",
+                                {
+                                  key: `wt:${effectiveGit.worktree}`,
+                                  className: "sw-tag sw-mono",
+                                  title: effectiveGit.worktreePath
+                                    ? `${effectiveGit.isWorktree ? "当前 Worktree" : "提及 Worktree"}：${effectiveGit.worktreePath}`
+                                    : `Worktree：${effectiveGit.worktree}`,
+                                },
+                                React.createElement(
+                                  "span",
+                                  { className: "sw-chip-k", style: { color: "var(--sw-feature)" } },
+                                  "WT",
+                                ),
+                                React.createElement("span", { className: "sw-chip-v" }, effectiveGit.worktree),
+                              )
+                            : null,
+                          (effectiveGitBranches.length > 0
+                            ? effectiveGitBranches
+                            : effectiveGit.branch
+                              ? [effectiveGit.branch]
+                              : []
+                          ).map((br) =>
+                            React.createElement(
+                              "span",
+                              {
+                                key: `br:${br}`,
+                                className: "sw-tag sw-mono",
+                                title: `Git 分支：${br}`,
+                              },
+                              React.createElement(
+                                "span",
+                                { className: "sw-chip-k", style: { color: "var(--sw-service)" } },
+                                "分支",
+                              ),
+                              React.createElement("span", { className: "sw-chip-v" }, br),
+                            ),
+                          ),
+                        ),
                       )
                     : null,
                   // 提及链接 / 仓库（≤ 5 个，安全 http/https 外链）

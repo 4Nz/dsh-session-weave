@@ -742,6 +742,56 @@ export class SqliteGraphStore implements GraphStore {
     });
   }
 
+  /**
+   * 关闭「关联跨 Agent 协同会话（Conch）」时立即清除 Conch 派生的外部会话实体与边，
+   * 不影响任何 DSH 会话、AI 摘要、人工整理标签或非 Conch 实体。
+   */
+  purgeConchData(): void {
+    this.withTx((db) => {
+      db.exec(`
+        DELETE FROM edges
+        WHERE provenance = 'conch'
+           OR (src_type = 'entity' AND src_id IN (SELECT id FROM entities WHERE kind = 'external_session'))
+           OR (dst_type = 'entity' AND dst_id IN (SELECT id FROM entities WHERE kind = 'external_session'));
+        DELETE FROM entity_aliases
+        WHERE entity_id IN (SELECT id FROM entities WHERE kind = 'external_session');
+        DELETE FROM entities
+        WHERE kind = 'external_session';
+        DELETE FROM sync_state
+        WHERE source_name = 'conch_sqlite';
+      `);
+      this.recomputeEntityWsStatsInTx(db);
+    });
+  }
+
+  /**
+   * 关闭 L2（代码文件与 SQL 表名）关联后，清理不再被任何边引用的孤立 L2 实体。
+   */
+  purgeOrphanL2Entities(): void {
+    this.withTx((db) => {
+      db.exec(`
+        DELETE FROM entity_aliases
+        WHERE entity_id IN (
+          SELECT e.id FROM entities e
+          WHERE e.kind IN ('file', 'table')
+            AND NOT EXISTS (
+              SELECT 1 FROM edges ed
+              WHERE (ed.src_type = 'entity' AND ed.src_id = e.id)
+                 OR (ed.dst_type = 'entity' AND ed.dst_id = e.id)
+            )
+        );
+        DELETE FROM entities
+        WHERE kind IN ('file', 'table')
+          AND NOT EXISTS (
+            SELECT 1 FROM edges ed
+            WHERE (ed.src_type = 'entity' AND ed.src_id = entities.id)
+               OR (ed.dst_type = 'entity' AND ed.dst_id = entities.id)
+          );
+      `);
+      this.recomputeEntityWsStatsInTx(db);
+    });
+  }
+
   // ============== 图遍历与总览查询（委派至 sqlite/graph-queries.ts） ==============
 
   getSessionEntities(

@@ -61,3 +61,46 @@ export function isMultiSelectClickEvent(
   if (e.altKey) return false;
   return isMac ? Boolean(e.shiftKey) : Boolean(e.ctrlKey || e.shiftKey);
 }
+
+export interface BrandNames {
+  isZh: boolean;
+  shortName: string;
+  fullName: string;
+}
+
+/**
+ * 识别当前语言环境（优先 DSH 宿主 locale 提示，其次 html[lang]，再次 navigator.language）：
+ * - 中文环境（zh / zh-CN / zh-TW / zh-HK 等）→ true（显示「鲸织」/「鲸织 · Session Weave」）
+ * - 英文及其他非中文环境 → false（显示「Session Weave」）
+ * - 无浏览器/宿主语言信息（如 Node 测试环境）默认回落 true
+ */
+export function detectChineseLocale(langHint?: string): boolean {
+  const hint = typeof langHint === "string" ? langHint.trim() : "";
+  if (hint && hint !== "locale.id") {
+    return /^zh(?:[-_]|$)/i.test(hint);
+  }
+  try {
+    if (typeof document !== "undefined") {
+      const htmlLang = document.documentElement?.lang?.trim();
+      if (htmlLang) return /^zh(?:[-_]|$)/i.test(htmlLang);
+    }
+  } catch {
+    // Ignore DOM access errors
+  }
+  try {
+    if (typeof navigator !== "undefined") {
+      const navLang =
+        (Array.isArray(navigator.languages) && navigator.languages[0]) || navigator.language || "";
+      if (navLang.trim()) return /^zh(?:[-_]|$)/i.test(navLang.trim());
+    }
+  } catch {
+    // Ignore navigator errors
+  }
+  return true;
+}
+
+export function getBrandNames(isZh: boolean): BrandNames {
+  return isZh
+    ? { isZh: true, shortName: "Session Weave 鲸织", fullName: "Session Weave 鲸织" }
+    : { isZh: false, shortName: "Session Weave", fullName: "Session Weave" };
+}

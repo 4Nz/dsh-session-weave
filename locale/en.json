@@ -1,7 +1,7 @@
 {
   "meta": {
-    "title": "Whale Weave (Session Weave)",
-    "description": "Weaves your DeepSeek Harness session history into a local knowledge graph and CJK hybrid search index. Sidebar session rows show entity tags and hover summaries; press ⌘⇧G to open the interactive relationship graph and insert native @session references. Open Settings → 鲸织 to manage indexing, optional Conch sync, LLM summaries, workspace opt-outs, refresh index, and snapshot export. Reads local session data, writes graph.db and settings.json under ~/.dsh/plugins/session-weave, may read the Conch SQLite database read-only, and may send recent turns to your configured model for summaries. Makes no other network requests.",
+    "title": "Session Weave",
+    "description": "No past session sinks out of sight: weaves your DSH conversations, files, Git branches, and cross-agent trails into a local knowledge web — hover for AI takeaways, hit ⌘⇧G / Ctrl+Shift+G or /weave to pull old context right back in. Full support for macOS, Windows, and Linux.",
     "detail": "README.en.md"
   }
 }

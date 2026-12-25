@@ -59,6 +59,8 @@ export interface HoverMetaItemDto {
   agents?: string[];
   agentKeys?: Array<{ agent: string; displayName: string }>;
   file?: string;
+  gitBranch?: string;
+  gitWorktree?: string;
 }
 
 export interface SearchHitDto {
@@ -184,6 +186,14 @@ export interface SessionDetailAgentDto {
   externalSessionId?: string;
 }
 
+export interface SessionDetailGitDto {
+  branch?: string;
+  branches: string[];
+  worktree?: string;
+  worktreePath?: string;
+  isWorktree: boolean;
+}
+
 export interface SessionDetailDto {
   sessionId: string;
   workspaceId: string;
@@ -199,6 +209,7 @@ export interface SessionDetailDto {
   identifiers: SessionDetailIdentifierDto[];
   agents: SessionDetailAgentDto[];
   lineage: SessionDetailLineageDto[];
+  git?: SessionDetailGitDto;
 }
 
 export interface WorkspaceViewDto {
@@ -237,6 +248,7 @@ export interface HealthPayloadDto {
     pendingIdleCount?: number;
   };
   defaultMaxReferences?: number;
+  defaultMaxHops?: 1 | 2;
 }
 
 export interface SettingsPayloadDto {

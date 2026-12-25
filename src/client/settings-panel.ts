@@ -4,7 +4,13 @@ import type {
   SettingsPayloadDto,
   WorkspaceViewDto,
 } from "../shared/rpc-protocol.js";
-import { detectMacPlatform, getPlatformShortcuts } from "./platform.js";
+import {
+  detectChineseLocale,
+  detectMacPlatform,
+  getBrandNames,
+  getPlatformShortcuts,
+  type BrandNames,
+} from "./platform.js";
 import { callWeaveRpc, type DshRpcClient } from "./rpc.js";
 
 type HealthPayload = HealthPayloadDto;
@@ -50,16 +56,19 @@ function formatSyncTime(ts: number): string {
 
 export function WeaveSettingsPanel(props: {
   rpc?: DshRpcClient;
+  getBrand?: () => BrandNames;
   onCacheInvalidate?: () => void;
   onSidebarTagsChange?: (show: boolean) => void;
   onHoverSummaryChange?: (show: boolean) => void;
 }) {
+  const brand = props.getBrand ? props.getBrand() : getBrandNames(detectChineseLocale());
   const [health, setHealth] = React.useState<HealthPayload | null>(null);
   const [settings, setSettings] = React.useState<SettingsPayload | null>(null);
   const [workspaces, setWorkspaces] = React.useState<WorkspaceRow[]>([]);
   const [loadError, setLoadError] = React.useState<string | null>(null);
   const [pendingAction, setPendingAction] = React.useState<PendingAction>(null);
   const [needsRefreshHint, setNeedsRefreshHint] = React.useState(false);
+  const [kwDraft, setKwDraft] = React.useState("");
   const [notice, setNotice] = React.useState<{
     tone: "info" | "success" | "warning" | "danger";
     text: string;
@@ -204,13 +213,18 @@ export function WeaveSettingsPanel(props: {
     }
   };
 
+  const conchNotInstalled = Boolean(
+    health && (!health.conch || (!health.conch.schemaOk && /not found/i.test(health.conch.detail ?? ""))),
+  );
   const conchStatusText = !settings?.enableConchSync
     ? "Conch 协同：已关闭"
-    : !health?.conch
-      ? "Conch 协同：尚未同步"
-      : health.conch.schemaOk
-        ? `Conch 协同：上次同步 ${formatSyncTime(health.conch.lastSyncedAt)}`
-        : `Conch 协同：仅本地模式（${health.conch.detail}）`;
+    : conchNotInstalled
+      ? "Conch 协同：未安装（可选）"
+      : !health?.conch
+        ? "Conch 协同：尚未同步"
+        : health.conch.schemaOk
+          ? `Conch 协同：上次同步 ${formatSyncTime(health.conch.lastSyncedAt)}`
+          : `Conch 协同：仅本地模式（${health.conch.detail}）`;
 
   const llmProgress =
     health?.llm?.eligibleSessions && health.llm.eligibleSessions > 0
@@ -236,7 +250,7 @@ export function WeaveSettingsPanel(props: {
         React.createElement(
           "div",
           { style: { display: "flex", alignItems: "center", gap: 8 } },
-          React.createElement("h2", { style: { margin: 0, fontSize: 18, lineHeight: "26px" } }, "鲸织 · Session Weave"),
+          React.createElement("h2", { style: { margin: 0, fontSize: 18, lineHeight: "26px" } }, brand.fullName),
           React.createElement("kbd", { className: "sw-kbd" }, shortcutLabel),
         ),
         React.createElement(
@@ -515,7 +529,9 @@ export function WeaveSettingsPanel(props: {
               React.createElement(
                 "div",
                 { style: { fontSize: 12, color: "var(--sw-muted)", marginTop: 2 } },
-                "只读同步 Claude、Codex、Antigravity、豆包 的协同路由元数据",
+                conchNotInstalled
+                  ? "未检测到 Conch 插件，不影响其他功能；如需关联 Claude、Codex、Antigravity、豆包，可在插件页搜索安装 @nz_in_dva/dsh-conch"
+                  : "只读同步 Claude、Codex、Antigravity、豆包 的协同路由元数据",
               ),
             ),
             React.createElement(ToggleSwitch, {
@@ -525,8 +541,8 @@ export function WeaveSettingsPanel(props: {
               onChange: (next) =>
                 void updateSettings(
                   { enableConchSync: next },
-                  next ? "已开启跨 Agent 协同关联" : "已关闭跨 Agent 协同关联",
-                  next,
+                  next ? "已开启跨 Agent 协同关联并完成同步" : "已关闭跨 Agent 协同关联并清理展示",
+                  false,
                 ),
             }),
           ),
@@ -551,8 +567,8 @@ export function WeaveSettingsPanel(props: {
               onChange: (next) =>
                 void updateSettings(
                   { enableL2Identifiers: next },
-                  next ? "已开启文件与表名关联（点击「刷新索引」生效）" : "已关闭文件与表名关联",
-                  true,
+                  next ? "已开启文件与表名关联并完成重提" : "已关闭文件与表名关联并清理展示",
+                  false,
                 ),
             }),
           ),
@@ -569,13 +585,173 @@ export function WeaveSettingsPanel(props: {
             React.createElement(
               "span",
               null,
-              `高级设置（隐私工作区排除${settings.optOutWorkspaces.length > 0 ? ` · 已排除 ${settings.optOutWorkspaces.length}` : ""} · 备份导出）`,
+              `高级设置（自定义关键词${settings.customKeywords.length > 0 ? ` ${settings.customKeywords.length}` : ""} · 跳数与引用 · 隐私排除${settings.optOutWorkspaces.length > 0 ? ` ${settings.optOutWorkspaces.length}` : ""} · 备份导出）`,
             ),
             React.createElement("span", { className: "sw-caret" }, "▾"),
           ),
           React.createElement(
             "div",
-            { style: { display: "flex", flexDirection: "column", gap: 14, marginTop: 14 } },
+            { style: { display: "flex", flexDirection: "column", gap: 16, marginTop: 14 } },
+            // 3a. 自定义关键词
+            React.createElement(
+              "div",
+              { style: { display: "flex", flexDirection: "column", gap: 8 } },
+              React.createElement("div", { style: { fontWeight: 500, fontSize: 12.5 } }, "自定义关键词（立即生效）"),
+              React.createElement(
+                "div",
+                { style: { fontSize: 12, color: "var(--sw-muted)" } },
+                "命中关键词的会话会自动打标，并固定展示在织网筛选栏的「自定义标签」行中。",
+              ),
+              settings.customKeywords.length > 0
+                ? React.createElement(
+                    "div",
+                    { className: "sw-tags" },
+                    settings.customKeywords.map((kw) =>
+                      React.createElement(
+                        "span",
+                        { key: kw, className: "sw-kw-chip" },
+                        React.createElement("span", null, kw),
+                        React.createElement(
+                          "button",
+                          {
+                            type: "button",
+                            className: "sw-kw-del",
+                            disabled: busy,
+                            title: `删除关键词「${kw}」`,
+                            "aria-label": `删除关键词 ${kw}`,
+                            onClick: () => {
+                              const nextKws = settings.customKeywords.filter((x) => x !== kw);
+                              void updateSettings(
+                                { customKeywords: nextKws },
+                                `已移除自定义关键词「${kw}」并更新索引`,
+                                false,
+                              );
+                            },
+                          },
+                          "×",
+                        ),
+                      ),
+                    ),
+                  )
+                : null,
+              React.createElement(
+                "div",
+                { style: { display: "flex", gap: 8 } },
+                React.createElement("input", {
+                  className: "sw-tag-popover-input",
+                  value: kwDraft,
+                  disabled: busy,
+                  placeholder: "输入业务关键词按回车，逗号可批量添加…",
+                  onChange: (e: React.ChangeEvent<HTMLInputElement>) => setKwDraft(e.target.value),
+                  onKeyDown: (e: React.KeyboardEvent<HTMLInputElement>) => {
+                    if (e.key === "Enter" && !e.nativeEvent.isComposing && kwDraft.trim()) {
+                      e.preventDefault();
+                      const incoming = kwDraft
+                        .split(/[,，\n]+/)
+                        .map((s) => s.trim())
+                        .filter(Boolean);
+                      const merged = [...new Set([...settings.customKeywords, ...incoming])];
+                      if (merged.length > settings.customKeywords.length) {
+                        setKwDraft("");
+                        void updateSettings(
+                          { customKeywords: merged },
+                          `已添加 ${merged.length - settings.customKeywords.length} 个自定义关键词并自动重提`,
+                          false,
+                        );
+                      } else {
+                        setKwDraft("");
+                      }
+                    }
+                  },
+                }),
+                React.createElement(
+                  "button",
+                  {
+                    type: "button",
+                    className: "sw-btn-sm",
+                    disabled: busy || !kwDraft.trim(),
+                    onClick: () => {
+                      const incoming = kwDraft
+                        .split(/[,，\n]+/)
+                        .map((s) => s.trim())
+                        .filter(Boolean);
+                      const merged = [...new Set([...settings.customKeywords, ...incoming])];
+                      setKwDraft("");
+                      if (merged.length > settings.customKeywords.length) {
+                        void updateSettings(
+                          { customKeywords: merged },
+                          `已添加 ${merged.length - settings.customKeywords.length} 个自定义关键词并自动重提`,
+                          false,
+                        );
+                      }
+                    },
+                  },
+                  "添加",
+                ),
+              ),
+            ),
+            React.createElement("div", { className: "sw-filter-divider" }),
+            // 3b. 默认跳数与引用上限覆盖
+            React.createElement(
+              "div",
+              { style: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: 14 } },
+              React.createElement(
+                "label",
+                { style: { display: "inline-flex", alignItems: "center", gap: 8, fontSize: 12.5 } },
+                React.createElement("span", { style: { fontWeight: 500 } }, "单点图谱默认跳数"),
+                React.createElement(
+                  "select",
+                  {
+                    className: "sw-select",
+                    "aria-label": "单点图谱默认跳数",
+                    value: String(settings.defaultMaxHops ?? 1),
+                    disabled: busy,
+                    onChange: (e: React.ChangeEvent<HTMLSelectElement>) => {
+                      const hops = Number(e.target.value) === 2 ? 2 : 1;
+                      void updateSettings(
+                        { defaultMaxHops: hops },
+                        `已设置单点图谱默认展开 ${hops} 跳关系`,
+                        false,
+                      );
+                    },
+                  },
+                  React.createElement("option", { value: "1" }, "1 跳（更聚焦）"),
+                  React.createElement("option", { value: "2" }, "2 跳（更广）"),
+                ),
+              ),
+              React.createElement(
+                "label",
+                { style: { display: "inline-flex", alignItems: "center", gap: 8, fontSize: 12.5 } },
+                React.createElement("span", { style: { fontWeight: 500 } }, "@session 引用上限"),
+                React.createElement(
+                  "select",
+                  {
+                    className: "sw-select",
+                    "aria-label": "引用上限覆盖",
+                    value: settings.maxReferencesOverride === null ? "auto" : String(settings.maxReferencesOverride),
+                    disabled: busy,
+                    onChange: (e: React.ChangeEvent<HTMLSelectElement>) => {
+                      const raw = e.target.value;
+                      const override = raw === "auto" ? null : Number(raw);
+                      void updateSettings(
+                        { maxReferencesOverride: override },
+                        override === null
+                          ? "已恢复跟随宿主默认引用上限"
+                          : `已覆盖单轮 @session 引用上限为 ${override} 条`,
+                        false,
+                      );
+                    },
+                  },
+                  React.createElement("option", { value: "auto" }, "跟随宿主（默认 3 条）"),
+                  React.createElement("option", { value: "3" }, "最多 3 条"),
+                  React.createElement("option", { value: "5" }, "最多 5 条"),
+                  React.createElement("option", { value: "8" }, "最多 8 条"),
+                  React.createElement("option", { value: "10" }, "最多 10 条"),
+                  React.createElement("option", { value: "20" }, "最多 20 条"),
+                ),
+              ),
+            ),
+            React.createElement("div", { className: "sw-filter-divider" }),
             workspaces.length > 0
               ? React.createElement(
                   "div",

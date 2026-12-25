@@ -951,6 +951,8 @@ export const WEAVE_CSS = `
   padding: 2px 6px;
   border-radius: 4px;
   cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .sw-link-btn:hover:not(:disabled) {
   background: var(--sw-hover);
@@ -1172,7 +1174,9 @@ export const WEAVE_CSS = `
   border-left: 1px solid var(--sw-line);
   display: grid;
   grid-template-rows: auto minmax(0, 1fr) auto;
+  min-width: 0;
   min-height: 0;
+  overflow: hidden;
   background: var(--sw-panel);
 }
 .sw-inspector-head {
@@ -1181,12 +1185,14 @@ export const WEAVE_CSS = `
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
 }
 .sw-inspector-meta {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
   font-size: 11.5px;
   color: var(--sw-muted);
 }

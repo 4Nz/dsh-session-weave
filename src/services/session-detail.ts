@@ -1,7 +1,9 @@
 import type { DshSessionEventLike, DshSessionQueryLike } from "../indexer/session-sync.js";
 import { extractSessionEventMessage, redactSensitiveTokens } from "../shared/event-text.js";
+import { extractGitRefsFromTexts, inspectCwdGitInfo } from "../shared/git-context.js";
 import type {
   SessionDetailDto,
+  SessionDetailGitDto,
   SessionDetailIdentifierDto,
   SessionDetailLinkDto,
 } from "../shared/rpc-protocol.js";
@@ -64,6 +66,9 @@ function dedupeAndFilterFiles(rawFiles: string[], limit: number): string[] {
 interface ExtractedArtifacts {
   links: SessionDetailLinkDto[];
   identifiers: SessionDetailIdentifierDto[];
+  gitBranches: string[];
+  gitWorktree?: string;
+  gitWorktreePath?: string;
 }
 
 const artifactCache = new Map<string, ExtractedArtifacts>();
@@ -192,17 +197,51 @@ export function extractSessionArtifactsFromTexts(texts: string[]): ExtractedArti
     if (m[1]) pushId(m[1].slice(0, 7), "commit");
   }
 
-  return { links, identifiers };
+  const gitRefs = extractGitRefsFromTexts(texts, MAX_ITEMS_PER_GROUP);
+
+  return {
+    links,
+    identifiers,
+    gitBranches: gitRefs.branches,
+    gitWorktree: gitRefs.worktree,
+    gitWorktreePath: gitRefs.worktreePath,
+  };
+}
+
+function collectGitCommandFromEvent(ev: DshSessionEventLike): string | null {
+  const data = ev.data;
+  if (!data || typeof data !== "object") return null;
+  const candidates: unknown[] = [data.command, data.cmd, data.arguments, data.input, data.args];
+  for (const cand of candidates) {
+    if (typeof cand === "string" && /\bgit\s+/i.test(cand)) {
+      return cand.slice(0, 600);
+    }
+    if (cand && typeof cand === "object") {
+      const obj = cand as Record<string, unknown>;
+      for (const k of ["command", "cmd", "CommandLine", "script"]) {
+        const v = obj[k];
+        if (typeof v === "string" && /\bgit\s+/i.test(v)) {
+          return v.slice(0, 600);
+        }
+      }
+    }
+  }
+  return null;
 }
 
 function collectTextsFromEvents(events: DshSessionEventLike[]): string[] {
   const texts: string[] = [];
-  // 先遍历消息事件，避免大量 tool/call、step 事件把早期对话里的链接/仓库顶出窗口
+  // 先遍历消息事件，避免大量 tool/call、step 事件把早期对话里的链接/仓库顶出窗口；同时保留含 git 命令的调用
   for (const ev of events) {
     const parsed = extractSessionEventMessage(ev);
-    if (parsed?.text) texts.push(parsed.text);
+    if (parsed?.text) {
+      texts.push(parsed.text);
+      continue;
+    }
+    const gitCmd = collectGitCommandFromEvent(ev);
+    if (gitCmd) texts.push(gitCmd);
   }
-  return texts.slice(-80);
+  return texts.slice(-100);
 }
 
 export async function buildSessionDetail(params: {
@@ -303,6 +342,39 @@ export async function buildSessionDetail(params: {
     }
   }
 
+  // 6. Git 分支与 Worktree（结合当前目录 .git 只读探测与会话历史命令/文本提及，去重 ≤ 5）
+  const cwdGit = inspectCwdGitInfo(meta?.cwd || sum?.workspaceId);
+  const mergedBranches: string[] = [];
+  const seenBranchKeys = new Set<string>();
+  const pushBranch = (b?: string) => {
+    const v = (b ?? "").trim();
+    if (!v || mergedBranches.length >= MAX_ITEMS_PER_GROUP) return;
+    const k = v.toLowerCase();
+    if (seenBranchKeys.has(k)) return;
+    seenBranchKeys.add(k);
+    mergedBranches.push(v);
+  };
+  if (cwdGit?.isWorktree && cwdGit.branch) {
+    pushBranch(cwdGit.branch);
+  }
+  for (const b of artifacts.gitBranches) pushBranch(b);
+  if (cwdGit?.branch) pushBranch(cwdGit.branch);
+
+  const worktreeName = cwdGit?.worktreeName || artifacts.gitWorktree;
+  const worktreePath = cwdGit?.worktreePath || artifacts.gitWorktreePath;
+  const isWorktree = Boolean(cwdGit?.isWorktree);
+  const primaryBranch = mergedBranches[0] || cwdGit?.branch;
+  const git: SessionDetailGitDto | undefined =
+    primaryBranch || mergedBranches.length > 0 || worktreeName || isWorktree
+      ? {
+          branch: primaryBranch,
+          branches: mergedBranches,
+          worktree: worktreeName,
+          worktreePath,
+          isWorktree,
+        }
+      : undefined;
+
   return {
     sessionId: sid,
     workspaceId: sum?.workspaceId ?? meta?.workspaceId ?? "",
@@ -318,5 +390,6 @@ export async function buildSessionDetail(params: {
     identifiers: artifacts.identifiers,
     agents,
     lineage,
+    git,
   };
 }

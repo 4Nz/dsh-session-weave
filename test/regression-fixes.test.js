@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -25,6 +25,11 @@ import {
   normalizeWorkspacePath,
   redactSensitiveTokens,
 } from "../lib/shared/event-text.js";
+import {
+  clearCwdGitCache,
+  extractGitRefsFromTexts,
+  inspectCwdGitInfo,
+} from "../lib/shared/git-context.js";
 import { clampInt, parseValidEdgeKey } from "../lib/shared/rpc-protocol.js";
 
 function createMockConchDb(dbPath, userVersion = 13) {
@@ -1042,6 +1047,399 @@ describe("Regression: Windows paths, temp dirs, opt-out purge & file extraction"
     assert.equal(blockedRes.ok, false);
 
     await store.close();
+  });
+
+  it("detects Git branch and worktree from cwd .git metadata, session commands, hover_meta, and L1 refs", async () => {
+    clearCwdGitCache();
+    const root = mkdtempSync(join(tmpdir(), "sw-git-test-"));
+    try {
+      // 1. 常规 Git 仓库
+      const mainRepo = join(root, "main-repo");
+      mkdirSync(join(mainRepo, ".git", "worktrees", "wt-mcp"), { recursive: true });
+      writeFileSync(join(mainRepo, ".git", "HEAD"), "ref: refs/heads/main\n", "utf8");
+      writeFileSync(
+        join(mainRepo, ".git", "worktrees", "wt-mcp", "HEAD"),
+        "ref: refs/heads/feat/mcp-bridge\n",
+        "utf8",
+      );
+
+      // 2. Git Worktree 目录（.git 为指向主库 worktrees/<name> 的文件）
+      const wtDir = join(root, "repo-wt-mcp");
+      mkdirSync(join(wtDir, "src"), { recursive: true });
+      writeFileSync(
+        join(wtDir, ".git"),
+        `gitdir: ${join(mainRepo, ".git", "worktrees", "wt-mcp")}\n`,
+        "utf8",
+      );
+
+      const mainGit = inspectCwdGitInfo(mainRepo, { bypassCache: true });
+      assert.equal(mainGit?.branch, "main");
+      assert.equal(mainGit?.isWorktree, false);
+
+      const wtGit = inspectCwdGitInfo(join(wtDir, "src"), { bypassCache: true });
+      assert.equal(wtGit?.branch, "feat/mcp-bridge");
+      assert.equal(wtGit?.isWorktree, true);
+      assert.equal(wtGit?.worktreeName, "repo-wt-mcp");
+
+      // 3. 对话与命令提取（过滤文件与关键词噪音，去重且 ≤5）
+      const extracted = extractGitRefsFromTexts([
+        "git worktree add ../wt-cache -b fix/redis-hot-key",
+        "git checkout src/index.ts && git switch release/0.2 && git push origin feat/mcp-bridge",
+        "当前分支：main，不要把 HEAD 或 origin 当分支",
+      ]);
+      assert.equal(extracted.worktree, "wt-cache");
+      assert.deepEqual(extracted.branches, ["fix/redis-hot-key", "release/0.2", "feat/mcp-bridge", "main"]);
+
+      // 4. 端到端通过 WeaveService 的 get_session_detail 与 hover_meta 返回 git 分支与 worktree
+      const store = new SqliteGraphStore(":memory:");
+      await store.init();
+      await store.upsertSessions([
+        { sessionId: "s-wt", workspaceId: mainRepo, cwd: wtDir, updatedAt: 3000 },
+      ]);
+      store.upsertSessionSummary({
+        sessionId: "s-wt",
+        workspaceId: mainRepo,
+        title: "Worktree 并行开发",
+        summary: "在独立 worktree 开发 MCP 端点",
+        decision: "",
+        updatedAt: 3000,
+      });
+
+      const service = new WeaveService({
+        store,
+        sessionQuery: {
+          async readSession() {
+            return {
+              events: [
+                {
+                  seq: 1,
+                  type: "tool/call",
+                  data: { command: "git switch -c feat/mcp-bridge && git merge release/0.2" },
+                },
+              ],
+            };
+          },
+        },
+      });
+
+      const detailRes = await service.call("curate", {
+        op: "get_session_detail",
+        sessionId: "s-wt",
+      });
+      assert.equal(detailRes.ok, true);
+      assert.equal(detailRes.value.git?.isWorktree, true);
+      assert.equal(detailRes.value.git?.worktree, "repo-wt-mcp");
+      assert.equal(detailRes.value.git?.branch, "feat/mcp-bridge");
+      assert.ok(detailRes.value.git?.branches.includes("release/0.2"));
+
+      const hoverRes = await service.call("hover_meta", { sessionIds: ["s-wt"] });
+      assert.equal(hoverRes.ok, true);
+      assert.equal(hoverRes.value.items["s-wt"]?.gitBranch, "feat/mcp-bridge");
+      assert.equal(hoverRes.value.items["s-wt"]?.gitWorktree, "repo-wt-mcp");
+
+      await store.close();
+    } finally {
+      clearCwdGitCache();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces enableConchSync off/on immediately, cleans orphan L2 entities, respects defaultMaxHops, and keeps LLM count <= eligible", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sw-toggle-test-"));
+    try {
+      const conchPath = join(dir, "agent-relay.sqlite");
+      const mock = createMockConchDb(conchPath, 13);
+      mock
+        .prepare("INSERT INTO relay_bridge VALUES ('b-1', 'claude', 'ext-1', 's-live', 0)")
+        .run();
+      mock
+        .prepare(
+          "INSERT INTO relay_subscription VALUES ('sub-1', 'claude', 'ext-1', '联调任务', '/repo/a', 's-live', 'active', '主题', 1000)",
+        )
+        .run();
+      mock.close();
+
+      const store = new SqliteGraphStore(":memory:");
+      await store.init();
+      const settingsStore = new WeaveSettingsStore(null, {
+        enableConchSync: true,
+        enableL2Identifiers: true,
+      });
+
+      await store.upsertSessions([
+        { sessionId: "s-live", workspaceId: "ws-1", cwd: "/repo/a", origin: "root", archived: false, updatedAt: 2000 },
+        { sessionId: "s-arch", workspaceId: "ws-1", cwd: "/repo/a", origin: "root", archived: true, updatedAt: 1500 },
+      ]);
+      store.upsertSessionSummary({
+        sessionId: "s-live",
+        workspaceId: "ws-1",
+        title: "活跃会话",
+        summary: "测试开关",
+        decision: "",
+        updatedAt: 2000,
+      });
+      // 给活跃和已归档会话都写 LLM 缓存，验证已梳理数不会大于可梳理活跃数（杜绝 322/319）
+      store.saveLlmSummaryCache({
+        sessionId: "s-live",
+        summary: "活跃 AI 摘要",
+        decision: "",
+        throughSeq: 2,
+        modelId: "test-model",
+        summarizedAt: 2000,
+      });
+      store.saveLlmSummaryCache({
+        sessionId: "s-arch",
+        summary: "归档 AI 摘要",
+        decision: "",
+        throughSeq: 2,
+        modelId: "test-model",
+        summarizedAt: 1500,
+      });
+      assert.equal(store.countEligibleSessionsForLlmSummary(), 1);
+      assert.equal(store.countLlmSummaries(), 1);
+
+      await store.addManualSessionTag("s-live", "人工标签保留");
+
+      const conchAdapter = new ConchSnapshotAdapter(conchPath, store, settingsStore);
+      const service = new WeaveService({ store, settingsStore, conchAdapter });
+
+      // 初始开启 Conch：应同步出 Claude 协同会话
+      const sync1 = await service.syncConch({ force: true });
+      assert.equal(sync1.ok, true);
+      const wsBefore = await service.call("workspaces", {});
+      assert.equal(wsBefore.value.agents.length, 1);
+      const hoverBefore = await service.call("hover_meta", { sessionIds: ["s-live"] });
+      assert.deepEqual(hoverBefore.value.items["s-live"].agents, ["Claude"]);
+
+      // 关闭 Conch 开关：必须立刻清除已入库的 Conch 数据且不影响人工标签与 DSH 会话
+      const offRes = await service.call("settings_update", { enableConchSync: false });
+      assert.equal(offRes.ok, true);
+      const wsAfterOff = await service.call("workspaces", {});
+      assert.equal(wsAfterOff.value.agents.length, 0, "agents must be cleared immediately when Conch turned off");
+      const hoverAfterOff = await service.call("hover_meta", { sessionIds: ["s-live"] });
+      assert.deepEqual(hoverAfterOff.value.items["s-live"].agents, []);
+      assert.ok(hoverAfterOff.value.items["s-live"].tags.includes("人工标签保留"));
+      const healthAfterOff = await service.call("health", {});
+      assert.equal(healthAfterOff.value.stats.externalSessions, 0);
+
+      // 重新开启 Conch 开关：立即重新同步恢复 Claude 协同
+      const onRes = await service.call("settings_update", { enableConchSync: true });
+      assert.equal(onRes.ok, true);
+      const wsAfterOn = await service.call("workspaces", {});
+      assert.equal(wsAfterOn.value.agents.length, 1, "agents must re-sync immediately when Conch turned back on");
+
+      // 更新 defaultMaxHops 与 maxReferencesOverride 应立即体现在 health 中
+      const hopRes = await service.call("settings_update", {
+        defaultMaxHops: 2,
+        maxReferencesOverride: 8,
+      });
+      assert.equal(hopRes.ok, true);
+      const health2 = await service.call("health", {});
+      assert.equal(health2.value.defaultMaxHops, 2);
+      assert.equal(health2.value.defaultMaxReferences, 8);
+
+      await store.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("registers /weave-summary host slash command and /weave client action command with locale-aware brand", async () => {
+    const { createWeaveHostRuntime } = await import("../lib/host-runtime.js");
+    const { readFileSync } = await import("node:fs");
+    const { fileURLToPath } = await import("node:url");
+    const { runInNewContext } = await import("node:vm");
+    const fakeReact = {
+      Fragment: Symbol("Fragment"),
+      createElement: (type, props, ...children) => ({ type, props, children }),
+      useState: (v) => [typeof v === "function" ? v() : v, () => {}],
+      useEffect: () => {},
+      useLayoutEffect: () => {},
+      useMemo: (fn) => fn(),
+      useCallback: (fn) => fn,
+      useRef: (v) => ({ current: v }),
+      useSyncExternalStore: (_sub, get) => get(),
+    };
+
+    const dir = mkdtempSync(join(tmpdir(), "sw-slash-test-"));
+    try {
+      const registeredHostCmds = new Map();
+      let llmCalls = 0;
+      const rt = createWeaveHostRuntime(
+        {
+          connection: { fetch: () => () => {} },
+          inject(services, cb) {
+            if (services.includes("commands")) {
+              const disposers = [];
+              cb({
+                connection: { fetch: () => () => {} },
+                commands: {
+                  register(cmd) {
+                    registeredHostCmds.set(cmd.name, cmd);
+                    return () => registeredHostCmds.delete(cmd.name);
+                  },
+                },
+                effect(fn) {
+                  const d = fn();
+                  if (typeof d === "function") disposers.push(d);
+                },
+              });
+              return { dispose: () => disposers.forEach((d) => d()) };
+            }
+          },
+          sessionQuery: {
+            async listSessions() {
+              return [
+                {
+                  header: { id: "s-cmd-1", workspaceId: "/repo/demo", cwd: "/repo/demo", origin: "root" },
+                  updatedAt: 2000,
+                },
+                {
+                  header: { id: "s-cmd-empty", workspaceId: "/repo/demo", cwd: "/repo/demo", origin: "root" },
+                  updatedAt: 2000,
+                },
+                {
+                  header: { id: "s-cmd-optout", workspaceId: "/repo/secret", cwd: "/repo/secret", origin: "root" },
+                  updatedAt: 2000,
+                },
+              ];
+            },
+            async readTitleSnapshots(ids) {
+              return ids.map((id) => ({ sessionId: id, status: "fulfilled", value: { title: { title: id } } }));
+            },
+            async readSession(id) {
+              if (id === "s-cmd-empty") {
+                return { header: { id, workspaceId: "/repo/demo" }, events: [] };
+              }
+              return {
+                header: { id, workspaceId: id.includes("optout") ? "/repo/secret" : "/repo/demo" },
+                events: [
+                  { seq: 1, type: "user/message", data: { text: "帮我检查 SQLite 缓存" } },
+                  { seq: 2, type: "assistant/message", data: { text: "已改为 WAL 模式并加上单测" } },
+                ],
+              };
+            },
+          },
+          get(name) {
+            if (name === "agentDefaultModel") {
+              return { currentSelection: () => ({ provider: "deepseek-official", model: "demo-llm" }) };
+            }
+            if (name === "llm") {
+              return {
+                async prepareCall(cfg) {
+                  llmCalls++;
+                  return {
+                    config: cfg,
+                    async *stream() {
+                      yield {
+                        type: "text-delta",
+                        text: JSON.stringify({
+                          summary: "排查并修复了 SQLite WAL 并发缓存问题",
+                          decision: "统一开启 WAL 模式并补充回归单测",
+                        }),
+                      };
+                      yield { type: "finish" };
+                    },
+                  };
+                },
+              };
+            }
+            return undefined;
+          },
+        },
+        {
+          dbPath: join(dir, "graph.db"),
+          settingsPath: join(dir, "settings.json"),
+          enableConchSync: false,
+        },
+      );
+      await rt.ready;
+      await rt.call("settings_update", { optOutWorkspaces: ["/repo/secret"] });
+
+      assert.ok(registeredHostCmds.has("weave-summary"), "must register /weave-summary host command");
+      const summaryCmd = registeredHostCmds.get("weave-summary");
+      const okRes = await summaryCmd.handler({ agent: { session: { header: { id: "s-cmd-1" } } } });
+      assert.equal(okRes.kind, "success");
+      assert.ok(okRes.text.includes("SQLite WAL"));
+      assert.ok(okRes.text.includes("统一开启 WAL 模式"));
+
+      const deniedRes = await summaryCmd.handler({ agent: { session: { header: { id: "s-cmd-optout" } } } });
+      assert.equal(deniedRes.kind, "error");
+      assert.ok(deniedRes.text.includes("排除"));
+
+      // 空会话（无任何对话消息）必须在底层拦截，不调用 LLM
+      const callsBeforeEmpty = llmCalls;
+      const emptyRes = await summaryCmd.handler({ agent: { session: { header: { id: "s-cmd-empty" } } } });
+      assert.equal(emptyRes.kind, "error");
+      assert.ok(emptyRes.text.includes("暂无对话消息"));
+      assert.equal(llmCalls, callsBeforeEmpty, "empty session must not trigger any LLM call");
+
+      await rt.dispose();
+      assert.equal(registeredHostCmds.has("weave-summary"), false, "dispose must unregister /weave-summary");
+
+      // 验证客户端 `/weave` Action 命令注册 + 中英文品牌名切换 + 点击唤起浮窗
+      const clientPath = fileURLToPath(new URL("../lib/client.js", import.meta.url));
+      const clientSrc = readFileSync(clientPath, "utf8");
+      let loadedMod = null;
+      const sandbox = {
+        window: {
+          __ModuleLoader__: {
+            load(spec) {
+              loadedMod = spec.factory((id) => {
+                if (id === "react") return fakeReact;
+                if (id === "react-dom") return { createPortal: (x) => x };
+                throw new Error(`unexpected require ${id}`);
+              });
+            },
+          },
+          addEventListener() {},
+          removeEventListener() {},
+        },
+        console,
+        setTimeout,
+        clearTimeout,
+      };
+      runInNewContext(clientSrc, sandbox);
+
+      const clientCmds = new Map();
+      let overlayController = null;
+      let activeLang = "zh";
+      loadedMod.apply({
+        slots: {
+          inject: (_n, fn) => fn(),
+          register(opts) {
+            if (opts.name === "shell.overlay" && typeof opts.inject === "function") {
+              overlayController = opts.inject().controller;
+            }
+            return () => {};
+          },
+        },
+        locale: {
+          register: () => () => {},
+          bind: () => (k) => (k === "locale.id" ? activeLang : k),
+        },
+        commandUi: {
+          register(contrib) {
+            clientCmds.set(contrib.name, contrib);
+            return () => clientCmds.delete(contrib.name);
+          },
+        },
+        connection: { rpc: { call: async () => ({ ok: true, value: {} }) } },
+      });
+
+      assert.ok(clientCmds.has("weave"), "must register /weave client action command");
+      const weaveCmd = clientCmds.get("weave");
+      assert.equal(weaveCmd.ui.kind, "action");
+      assert.equal(weaveCmd.label(), "Session Weave 鲸织");
+      activeLang = "en";
+      assert.equal(weaveCmd.label(), "Session Weave");
+      assert.equal(overlayController.getSnapshot().open, false);
+      weaveCmd.ui.run({ sessionId: "s-cmd-1" });
+      assert.equal(overlayController.getSnapshot().open, true);
+      assert.equal(overlayController.getSnapshot().seedSessionId, "s-cmd-1");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

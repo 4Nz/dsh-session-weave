@@ -20,6 +20,7 @@ import {
   type DshWorkspaceRegistryLike,
 } from "../indexer/session-sync.js";
 import { normalizeWorkspacePath, redactSensitiveTokens } from "../shared/event-text.js";
+import { inspectCwdGitInfo } from "../shared/git-context.js";
 import { clampInt } from "../shared/rpc-protocol.js";
 import { planMentionInsertion } from "./mention.js";
 import type { StagedRefMode, StagedSessionRef } from "./reference-context.js";
@@ -359,6 +360,7 @@ export class WeaveService {
                 pendingIdleCount: 0,
               },
               defaultMaxReferences: this.getEffectiveMaxReferences(),
+              defaultMaxHops: this.settingsStore.get().defaultMaxHops,
             },
           };
         }
@@ -390,7 +392,10 @@ export class WeaveService {
                   .slice(0, 10)
               : [],
             workspaceId: typeof p.workspaceId === "string" ? p.workspaceId : "",
-            maxHops: p.maxHops === 2 ? 2 : 1,
+            maxHops:
+              p.maxHops === 1 || p.maxHops === 2
+                ? p.maxHops
+                : this.settingsStore.get().defaultMaxHops,
             includeArchived: Boolean(p.includeArchived),
             crossWorkspace: Boolean(p.crossWorkspace),
             agentFilter: typeof p.agentFilter === "string" ? p.agentFilter : undefined,
@@ -448,26 +453,33 @@ export class WeaveService {
               agents: string[];
               agentKeys?: Array<{ agent: string; displayName: string }>;
               file?: string;
+              gitBranch?: string;
+              gitWorktree?: string;
             }
           > = {};
+          const conchEnabled = this.settingsStore.get().enableConchSync;
           for (const id of ids) {
             const sum = Object.hasOwn(summaries, id) ? summaries[id] : undefined;
+            const meta = this.store.getSessionMeta(id);
+            const gitInfo = inspectCwdGitInfo(meta?.cwd || sum?.workspaceId);
             const ents = Object.hasOwn(entityMap, id) ? entityMap[id] : [];
             const entityEnts = ents.filter((e) => e.kind !== "external_session").slice(0, 3);
             const tags = entityEnts.map((e) => e.canonicalName);
             const tagItems = entityEnts.map((e) => ({ name: e.canonicalName, kind: e.kind }));
             const agentMap = new Map<string, string>();
-            for (const e of ents) {
-              if (e.kind !== "external_session") continue;
-              const agentKey = String(e.metadata?.agent ?? "").trim().toLowerCase();
-              const displayName = String(e.metadata?.agentDisplayName ?? e.metadata?.agent ?? "").trim();
-              if (displayName && !agentMap.has(agentKey || displayName)) {
-                agentMap.set(agentKey || displayName, displayName);
+            if (conchEnabled) {
+              for (const e of ents) {
+                if (e.kind !== "external_session") continue;
+                const agentKey = String(e.metadata?.agent ?? "").trim().toLowerCase();
+                const displayName = String(e.metadata?.agentDisplayName ?? e.metadata?.agent ?? "").trim();
+                if (displayName && !agentMap.has(agentKey || displayName)) {
+                  agentMap.set(agentKey || displayName, displayName);
+                }
               }
             }
             const agents = [...agentMap.values()];
             const agentKeys = [...agentMap.entries()].map(([agent, displayName]) => ({ agent, displayName }));
-            if (sum || tags.length > 0 || agents.length > 0) {
+            if (sum || tags.length > 0 || agents.length > 0 || gitInfo?.branch || gitInfo?.worktreeName) {
               items[id] = {
                 summary: sum?.summary ?? "",
                 decision: sum?.decision || undefined,
@@ -477,6 +489,8 @@ export class WeaveService {
                 agents,
                 agentKeys,
                 file: sum?.files?.[0],
+                gitBranch: gitInfo?.branch,
+                gitWorktree: gitInfo?.worktreeName,
               };
             }
           }
@@ -582,7 +596,7 @@ export class WeaveService {
             ok: true,
             value: {
               workspaces,
-              agents: this.store.listAgents(),
+              agents: this.settingsStore.get().enableConchSync ? this.store.listAgents() : [],
             },
           };
         }
@@ -641,6 +655,16 @@ export class WeaveService {
           if (prevSettings.enableLlmSummary && !updated.enableLlmSummary) {
             this.llmSummarizer?.cancelPending();
           }
+          // 关闭 Conch 协同时立即清理已派生的跨 Agent 实体与边；重新开启时立即同步回来
+          if (prevSettings.enableConchSync && !updated.enableConchSync) {
+            this.store.purgeConchData();
+          } else if (!prevSettings.enableConchSync && updated.enableConchSync) {
+            try {
+              await this.syncConch({ force: true });
+            } catch {
+              // 同步失败不影响配置保存返回
+            }
+          }
           // 敏感工作区开启 opt-out 时立即清除已有派生摘要、LLM 缓存与边，并取消待跑定时任务
           for (const wsId of updated.optOutWorkspaces) {
             if (!prevOptOut.has(wsId)) {
@@ -658,6 +682,9 @@ export class WeaveService {
             } catch {
               // 存量规则补扫失败不影响配置保存返回
             }
+          }
+          if (l2Changed && !updated.enableL2Identifiers) {
+            this.store.purgeOrphanL2Entities();
           }
           return { ok: true, value: { settings: updated } };
         }

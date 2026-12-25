@@ -541,8 +541,8 @@ export class DshSessionIndexer {
       });
     }
 
-    // 3. 从发起会话工具调用提取精确 Conch relayed_to 边（confidence=1.0）
-    if (conchRelayHits.length > 0) {
+    // 3. 从发起会话工具调用提取精确 Conch relayed_to 边（受 enableConchSync 开关控制）
+    if (settings.enableConchSync && conchRelayHits.length > 0) {
       const relayEntities: EntityRecord[] = [];
       const relayEdges: GraphEdge[] = [];
       for (const hit of conchRelayHits) {

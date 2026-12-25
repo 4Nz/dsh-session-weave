@@ -53,11 +53,26 @@ export interface WeavePluginConfig {
   mcpPort?: number;
 }
 
+export interface DshCommandsServiceLike {
+  register?(command: {
+    name: string;
+    description: string;
+    recordInput?: boolean;
+    handler: (invocation: {
+      rawInput?: string;
+      agent?: { session?: { id?: string; header?: { id?: string } } };
+    }) =>
+      | Promise<{ kind: "success" | "error"; text?: string }>
+      | { kind: "success" | "error"; text?: string };
+  }): (() => void) | void;
+}
+
 export interface HostContextLike {
   connection: DshConnectionLike;
   sessionQuery?: DshSessionQueryLike;
   workspaceRegistry?: DshWorkspaceRegistryLike;
   sessionGraphStoreProvider?: GraphStoreProvider;
+  commands?: DshCommandsServiceLike;
   logger?: {
     info?(...args: unknown[]): void;
     warn?(...args: unknown[]): void;
@@ -65,6 +80,10 @@ export interface HostContextLike {
   provide?(name: string, value: unknown): void;
   get?(name: string): unknown;
   on?(event: string, listener: (...args: unknown[]) => void): () => void;
+  inject?(
+    services: string[],
+    callback: (scope: HostContextLike) => void,
+  ): (() => void) | { dispose?(): void } | void;
   effect?(callback: () => void | (() => void | Promise<void>)): void;
 }
 
@@ -196,6 +215,7 @@ export function createWeaveHostRuntime(
     backendMeta,
   });
 
+  let disposed = false;
   const eventDisposers: Array<() => void> = [];
 
   // 注册 L2 只读按需深读工具 `read_weave_session`（热重载时自动随 eventDisposers 注销释放）
@@ -234,6 +254,88 @@ export function createWeaveHostRuntime(
     }
   } catch (err) {
     ctx.logger?.warn?.("[session-weave] register agent tools skipped: %s", String(err));
+  }
+
+  // 注册斜杠命令 `/weave-summary`（通过 ctx.inject(["commands"]) 等待 commands 服务就绪后注册，支持热重载释放）
+  const registerSummaryCommand = (commandsSvc: DshCommandsServiceLike | undefined): (() => void) | undefined => {
+    if (!commandsSvc || typeof commandsSvc.register !== "function") return undefined;
+    const disposeSummaryCmd = commandsSvc.register({
+      name: "weave-summary",
+      description: "使用 AI 总结当前会话摘要与关键结论（Session Weave 鲸织）",
+      recordInput: false,
+      async handler(invocation) {
+        const sid =
+          invocation?.agent?.session?.header?.id?.trim() ||
+          invocation?.agent?.session?.id?.trim() ||
+          "";
+        if (!sid) {
+          return { kind: "error", text: "无法确定当前会话 ID。" };
+        }
+        const meta = store.getSessionMeta(sid);
+        const wsId = meta?.workspaceId || "";
+        const cwd = meta?.cwd || "";
+        if (
+          meta?.optOut ||
+          (wsId && settingsStore.isOptOut(wsId, cwd)) ||
+          (cwd && settingsStore.isOptOut(cwd))
+        ) {
+          return {
+            kind: "error",
+            text: "当前工作区已在 Session Weave 设置中排除索引，无法生成摘要。",
+          };
+        }
+        const res = await service.call("curate", {
+          op: "summarize_session",
+          sessionId: sid,
+          force: true,
+        });
+        if (!res.ok) {
+          return {
+            kind: "error",
+            text: res.error?.message ?? "AI 摘要生成失败，请确认当前会话已有对话消息且已配置默认模型。",
+          };
+        }
+        const val = (res.value ?? {}) as { summary?: string; decision?: string };
+        const summary = (val.summary ?? "").trim();
+        const decision = (val.decision ?? "").trim();
+        const lines = ["已更新当前会话的 AI 摘要："];
+        if (summary) lines.push(summary);
+        if (decision && decision !== summary && !summary.includes(decision)) {
+          lines.push(`结论：${decision}`);
+        }
+        return { kind: "success", text: lines.join("\n") };
+      },
+    });
+    return typeof disposeSummaryCmd === "function" ? disposeSummaryCmd : undefined;
+  };
+
+  try {
+    if (typeof ctx.inject === "function") {
+      const fork = ctx.inject(["commands"], (scope) => {
+        if (disposed) return;
+        const off = registerSummaryCommand(
+          (scope.commands ?? scope.get?.("commands")) as DshCommandsServiceLike | undefined,
+        );
+        if (off) {
+          if (typeof scope.effect === "function") scope.effect(() => off);
+          else eventDisposers.push(off);
+        }
+      });
+      if (typeof fork === "function") {
+        eventDisposers.push(fork);
+      } else if (fork && typeof fork.dispose === "function") {
+        eventDisposers.push(() => fork.dispose?.());
+      }
+    } else {
+      const off = registerSummaryCommand(
+        (ctx.commands ?? (typeof ctx.get === "function" ? ctx.get("commands") : undefined)) as
+          | DshCommandsServiceLike
+          | undefined,
+      );
+      if (off) eventDisposers.push(off);
+    }
+  } catch (err) {
+    ctx.logger?.warn?.("[session-weave] register slash command skipped: %s", String(err));
   }
 
   // 可选 MCP 服务：config.enableMcp === true 时在 127.0.0.1 暴露只读查询工具给其它 Agent
@@ -339,7 +441,6 @@ export function createWeaveHostRuntime(
     if (typeof offPreStep === "function") eventDisposers.push(offPreStep);
   }
 
-  let disposed = false;
   let conchTimer: ReturnType<typeof setInterval> | null = null;
   let reconcileTimer: ReturnType<typeof setInterval> | null = null;
   let llmSweepHeartbeat: ReturnType<typeof setInterval> | null = null;
@@ -359,9 +460,14 @@ export function createWeaveHostRuntime(
         await sessionIndexer.syncAllSessions();
         if (disposed) return;
 
-        // 2. 首次 Conch 只读整表快照 diff
+        // 2. 首次 Conch 只读整表快照 diff（若设置已关闭则启动时自动清理历史残留 Conch 派生数据）
         if (settingsStore.get().enableConchSync) {
           await service.syncConch();
+        } else {
+          store.purgeConchData();
+        }
+        if (!settingsStore.get().enableL2Identifiers) {
+          store.purgeOrphanL2Entities();
         }
       }
       if (disposed) return;

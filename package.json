@@ -1,7 +1,7 @@
 {
   "name": "@nz_in_dva/dsh-session-weave",
   "version": "0.1.0",
-  "description": "Whale Weave (Session Weave): zero-intrusion session graph, CJK hybrid search, and native @session context weaving plugin for DeepSeek Harness (DSH).",
+  "description": "No past session sinks out of sight: weaves DSH conversations, files, Git branches, and cross-agent trails into a local knowledge web (macOS / Windows / Linux).",
   "icon": "./assets/icon.png",
   "keywords": [
     "deepseek",
@@ -25,13 +25,15 @@
   "files": [
     "lib",
     "assets/icon.png",
+    "assets/screenshots/*.png",
     "locale/*.json",
     "cordis.patch.yml",
     "README.md",
     "README.en.md",
     "CHANGELOG.md",
     "LICENSE",
-    "docs/design-v2.1.md"
+    "docs/design-v2.1.md",
+    "docs/custom-graph-store-roadmap.md"
   ],
   "type": "module",
   "engines": {
@@ -70,6 +72,8 @@
     },
     "client": {
       "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-commands",
         "@deepseek-ai/dsh-client-ui-slots",
         "@deepseek-ai/dsh-client-ui-sidebar",
         "@deepseek-ai/dsh-client-ui-workspace",

@@ -31,7 +31,12 @@ import { OverlayGraphCanvas } from "./overlay/graph-canvas.js";
 import { OverlayInspectorPanel } from "./overlay/inspector-panel.js";
 import { OverlayListView } from "./overlay/list-view.js";
 import { OverlayNodeContextMenu } from "./overlay/node-context-menu.js";
-import { detectMacPlatform } from "./platform.js";
+import {
+  detectChineseLocale,
+  detectMacPlatform,
+  getBrandNames,
+  type BrandNames,
+} from "./platform.js";
 import {
   callWeaveRpc,
   type ComposerBridge,
@@ -182,6 +187,7 @@ export function WeaveOverlayModal(props: {
   onOpenTagEditor?: (sessionId: string, title?: string) => void;
   tagMutationNonce?: number;
   embedded?: boolean;
+  getBrand?: () => BrandNames;
 }) {
   const snap = React.useSyncExternalStore(
     props.controller.subscribe,
@@ -276,6 +282,7 @@ export function WeaveOverlayModal(props: {
   const [workspaces, setWorkspaces] = React.useState<WorkspaceView[]>([]);
   const [agents, setAgents] = React.useState<AgentView[]>([]);
   const [maxRefs, setMaxRefs] = React.useState<number>(3);
+  const [defaultMaxHops, setDefaultMaxHops] = React.useState<1 | 2>(1);
   const [draftIds, setDraftIds] = React.useState<string[]>([]);
   const [summarizingSid, setSummarizingSid] = React.useState<string | null>(null);
   const [inspectedDetail, setInspectedDetail] = React.useState<SessionDetailDto | null>(null);
@@ -543,14 +550,24 @@ export function WeaveOverlayModal(props: {
       if (res.ok && res.value) {
         setWorkspaces(res.value.workspaces.filter((w) => !w.optOut));
         setAgents(res.value.agents);
+        if (res.value.agents.length === 0) {
+          setAgentFilter((prev) => (prev === "all" ? prev : "all"));
+        }
       }
     });
-    void callWeaveRpc<{ defaultMaxReferences?: number }>(props.rpc, "health", {}).then((res) => {
+    void callWeaveRpc<{ defaultMaxReferences?: number; defaultMaxHops?: 1 | 2 }>(
+      props.rpc,
+      "health",
+      {},
+    ).then((res) => {
       if (res.ok && res.value?.defaultMaxReferences) {
         setMaxRefs(res.value.defaultMaxReferences);
       }
+      if (res.ok && (res.value?.defaultMaxHops === 1 || res.value?.defaultMaxHops === 2)) {
+        setDefaultMaxHops(res.value.defaultMaxHops);
+      }
     });
-  }, [isOpen, props.rpc]);
+  }, [isOpen, props.rpc, refreshNonce]);
 
   // L3 热门实体随工作区与 L2 实体分类独立拉取（带序号防竞态）
   React.useEffect(() => {
@@ -624,7 +641,7 @@ export function WeaveOverlayModal(props: {
           }>(props.rpc, "subgraph", {
             seedSessionIds: [centerSessionId],
             workspaceId: wsFilter,
-            maxHops: 2,
+            maxHops: defaultMaxHops,
             includeArchived,
             crossWorkspace: wsFilter === "",
             agentFilter: agentFilter === "all" ? undefined : agentFilter,
@@ -667,6 +684,7 @@ export function WeaveOverlayModal(props: {
     tagFilter,
     agentFilter,
     includeArchived,
+    defaultMaxHops,
     props.rpc,
     refreshNonce,
   ]);
@@ -1171,7 +1189,7 @@ export function WeaveOverlayModal(props: {
       className: `sw-modal ${snap.view === "graph" ? "sw-graph-mode" : ""} ${props.embedded ? "sw-modal-embedded" : ""}`,
       role: props.embedded ? "region" : "dialog",
       "aria-modal": props.embedded ? undefined : true,
-      "aria-label": "鲸织 · Session Weave",
+      "aria-label": (props.getBrand ? props.getBrand() : getBrandNames(detectChineseLocale())).fullName,
       onClick: () => {
         if (contextMenu) setContextMenu(null);
       },

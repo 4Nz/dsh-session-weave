@@ -238,7 +238,9 @@ export function countLlmSummaries(rt: SqliteStoreRuntime): number {
       JOIN graph_sessions gs ON gs.session_id = lc.session_id
       WHERE lc.summary <> ''
         AND gs.deleted = 0
+        AND gs.archived = 0
         AND gs.opt_out = 0
+        AND gs.origin <> 'subagent'
     `)
     .get() as { c: number } | undefined;
   return row?.c ?? 0;
