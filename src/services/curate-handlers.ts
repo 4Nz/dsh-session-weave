@@ -1,11 +1,14 @@
+import type { DshSessionQueryLike } from "../indexer/session-sync.js";
 import type { SqliteGraphStore } from "../store/sqlite-store.js";
 import { clampInt, parseValidEdgeKey } from "../shared/rpc-protocol.js";
 import type { LlmSessionSummarizer } from "./llm-summarizer.js";
 import type { StagedSessionRef } from "./reference-context.js";
+import { buildSessionDetail } from "./session-detail.js";
 import type { WeaveResult } from "./weave-service.js";
 
 export interface CurateHandlerContext {
   store: SqliteGraphStore;
+  sessionQuery?: DshSessionQueryLike;
   llmSummarizer?: LlmSessionSummarizer;
   isSessionOptOut: (sessionId: string) => boolean;
   setStagedRefs: (targetSessionId: string, refs: StagedSessionRef[]) => StagedSessionRef[];
@@ -95,6 +98,25 @@ const CURATE_HANDLERS: Record<string, CurateOpHandler> = {
   async get_staged_refs(p, ctx) {
     const targetSid = nonEmptyStr(p.targetSessionId);
     return { ok: true, value: { targetSessionId: targetSid, refs: ctx.getStagedRefs(targetSid) } };
+  },
+
+  async get_session_detail(p, ctx) {
+    const sid = nonEmptyStr(p.sessionId);
+    if (!sid) {
+      return { ok: false, error: { code: "invalid_session", message: "缺少 sessionId" } };
+    }
+    if (ctx.isSessionOptOut(sid)) {
+      return { ok: false, error: { code: "opt_out_workspace", message: "该工作区已排除索引，无法查看详情" } };
+    }
+    const detail = await buildSessionDetail({
+      store: ctx.store,
+      sessionQuery: ctx.sessionQuery,
+      sessionId: sid,
+    });
+    if (!detail) {
+      return { ok: false, error: { code: "not_found", message: "未找到会话详情" } };
+    }
+    return { ok: true, value: detail };
   },
 
   async get_session_tags(p, ctx) {

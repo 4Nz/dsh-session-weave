@@ -154,6 +154,51 @@ export interface TopEntityViewDto {
   kind: string;
   canonicalName: string;
   sessionCount: number;
+  manual?: boolean;
+}
+
+export interface SessionDetailLinkDto {
+  label: string;
+  url: string;
+  kind: "repo" | "doc" | "url";
+}
+
+export interface SessionDetailIdentifierDto {
+  label: string;
+  kind: "table" | "api" | "issue" | "commit";
+}
+
+export interface SessionDetailLineageDto {
+  sessionId: string;
+  title: string;
+  relation: string;
+  direction: "parent" | "child";
+  archived: boolean;
+}
+
+export interface SessionDetailAgentDto {
+  entityId: string;
+  agent: string;
+  displayName: string;
+  title: string;
+  externalSessionId?: string;
+}
+
+export interface SessionDetailDto {
+  sessionId: string;
+  workspaceId: string;
+  title: string;
+  summary: string;
+  decision: string;
+  summarySource: "llm" | "rule";
+  updatedAt: number;
+  archived: boolean;
+  tags: Array<{ entityId: string; name: string; kind: string; manual: boolean }>;
+  files: string[];
+  links: SessionDetailLinkDto[];
+  identifiers: SessionDetailIdentifierDto[];
+  agents: SessionDetailAgentDto[];
+  lineage: SessionDetailLineageDto[];
 }
 
 export interface WorkspaceViewDto {

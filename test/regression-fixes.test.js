@@ -811,5 +811,237 @@ describe("Regression: Windows paths, temp dirs, opt-out purge & file extraction"
 
     await store.close();
   });
+
+  it("prioritizes custom manual tags and newly added customKeywords in top_entities and search immediately", async () => {
+    const store = new SqliteGraphStore(":memory:");
+    await store.init();
+    const settingsStore = new WeaveSettingsStore(null, { customKeywords: [] });
+
+    // 先造 14 个高频自动实体（每个关联 2 条会话），把普通 1 条会话实体挤出前 12 名
+    const mockSessions = [];
+    const mockEvents = {};
+    for (let i = 1; i <= 14; i++) {
+      for (const suffix of ["a", "b"]) {
+        const sid = `s-auto-${i}-${suffix}`;
+        mockSessions.push({
+          header: { id: sid, workspaceId: "ws-1", cwd: "/repo/ws-1", origin: "root" },
+          updatedAt: 1000 + i,
+        });
+        mockEvents[sid] = [{ seq: 1, type: "user/message", data: { text: `讨论 customAuto${i}Service` } }];
+      }
+    }
+    mockSessions.push({
+      header: { id: "s-custom-kw", workspaceId: "ws-1", cwd: "/repo/ws-1", origin: "root" },
+      updatedAt: 500,
+    });
+    mockEvents["s-custom-kw"] = [
+      { seq: 1, type: "user/message", data: { text: "今天和星际鲸鱼项目做联调" } },
+    ];
+
+    const indexer = new DshSessionIndexer({
+      store,
+      settingsStore,
+      sessionQuery: {
+        async listSessions() {
+          return mockSessions;
+        },
+        async readTitleSnapshots(ids) {
+          return ids.map((id) => ({ sessionId: id, status: "fulfilled", value: { title: { title: id } } }));
+        },
+        async readSession(id) {
+          return { events: mockEvents[id] ?? [] };
+        },
+      },
+    });
+    await indexer.syncAllSessions();
+
+    const service = new WeaveService({ store, settingsStore, sessionIndexer: indexer });
+
+    // 1. 给单条会话新增手动自定义标签（仅 1 条会话），必须置顶出现在 top_entities 且带 manual=true
+    const addRes = await service.call("curate", {
+      op: "add_session_tag",
+      sessionId: "s-custom-kw",
+      tag: "老板重点关注",
+    });
+    assert.equal(addRes.ok, true);
+
+    const top1 = await service.call("top_entities", { limit: 12 });
+    assert.equal(top1.ok, true);
+    assert.equal(top1.value.entities[0]?.canonicalName, "老板重点关注");
+    assert.equal(top1.value.entities[0]?.manual, true);
+
+    // 2. 通过 settings_update 新增自定义关键词「星际鲸鱼」，应立即补扫存量会话并出现在 top_entities 与 search 中
+    const upd = await service.call("settings_update", { customKeywords: ["星际鲸鱼"] });
+    assert.equal(upd.ok, true);
+
+    const top2 = await service.call("top_entities", { limit: 12 });
+    assert.equal(top2.ok, true);
+    const kwEnt = top2.value.entities.find((e) => e.canonicalName === "星际鲸鱼");
+    assert.ok(kwEnt, "newly added customKeyword must appear in top_entities immediately");
+    assert.equal(kwEnt.manual, true);
+
+    const searchRes = await service.call("search", { query: "星际鲸鱼", limit: 10 });
+    assert.equal(searchRes.ok, true);
+    assert.ok(searchRes.value.hits.some((h) => h.sessionId === "s-custom-kw"));
+
+    await store.close();
+  });
+
+  it("extracts rich session detail (links, repos, tables, APIs, lineage, tags) capped at 5 per group and blocks opt-out", async () => {
+    const store = new SqliteGraphStore(":memory:");
+    await store.init();
+    const settingsStore = new WeaveSettingsStore(null, { optOutWorkspaces: ["/repo/secret"] });
+
+    await store.upsertSessions([
+      { sessionId: "s-parent", workspaceId: "ws-1", updatedAt: 1000 },
+      { sessionId: "s-child", workspaceId: "ws-1", updatedAt: 2000 },
+      { sessionId: "s-optout", workspaceId: "/repo/secret", optOut: true, updatedAt: 2000 },
+    ]);
+    store.upsertSessionSummary({
+      sessionId: "s-parent",
+      workspaceId: "ws-1",
+      title: "父会话",
+      summary: "背景调研",
+      decision: "",
+      updatedAt: 1000,
+    });
+    store.upsertSessionSummary({
+      sessionId: "s-child",
+      workspaceId: "ws-1",
+      title: "DBeaver MCP 调研",
+      summary: "社区版无 MCP 支持，改用第三方开源桥接",
+      decision: "优先采用 mcp-server-jdbc 桥接方案",
+      files: [
+        "DBeaver.app",
+        "/Users/demo/code_repository",
+        "/Users/demo/mem-poc",
+        "scripts/repair.py",
+        "/Users/demo/scripts/repair.py",
+        "README.md",
+        "src/a.ts",
+        "src/b.ts",
+        "src/c.ts",
+        "src/d.ts",
+      ],
+      updatedAt: 2000,
+    });
+    await store.applyMutations({
+      entities: [
+        {
+          id: "ext_codex_1",
+          kind: "external_session",
+          kindFamily: "identifier",
+          scopeKey: "",
+          canonicalName: "会话 01a2a76d",
+          provenance: "conch",
+          confidence: 0.98,
+          metadata: { agent: "codex", agentDisplayName: "Codex", externalSessionId: "01a2a76d" },
+          updatedAt: 2000,
+        },
+      ],
+      edges: [
+        {
+          id: "lin-1",
+          srcType: "session",
+          srcId: "s-child",
+          dstType: "session",
+          dstId: "s-parent",
+          relation: "forked_from",
+          provenance: "native-lineage",
+          confidence: 1,
+          updatedAt: 2000,
+        },
+        {
+          id: "conch-e1",
+          srcType: "session",
+          srcId: "s-child",
+          dstType: "entity",
+          dstId: "ext_codex_1",
+          relation: "conch_route",
+          provenance: "conch",
+          confidence: 1,
+          updatedAt: 2000,
+        },
+        {
+          id: "conch-e2",
+          srcType: "session",
+          srcId: "s-child",
+          dstType: "entity",
+          dstId: "ext_codex_1",
+          relation: "conch_notified",
+          provenance: "conch",
+          confidence: 1,
+          updatedAt: 2000,
+        },
+      ],
+    });
+    for (let i = 1; i <= 7; i++) {
+      await store.addManualSessionTag("s-child", `标签${i}`);
+    }
+
+    const service = new WeaveService({
+      store,
+      settingsStore,
+      sessionQuery: {
+        async readSession() {
+          return {
+            events: [
+              {
+                seq: 1,
+                type: "user/message",
+                data: {
+                  text: [
+                    "参考 https://github.com/dbeaver/dbeaver 和 https://docs.example.com/mcp/guide",
+                    "还有 https://github.com/org/repo2 https://github.com/org/repo3 https://github.com/org/repo4 https://github.com/org/repo5 https://github.com/org/repo6",
+                    "查询 SELECT * FROM user_orders JOIN payment_logs; 调用 /api/v1/mcp/tools 关联 CVE-2025-12345 PR #88 commit ec71ada",
+                  ].join("\n"),
+                },
+              },
+            ],
+          };
+        },
+      },
+    });
+
+    const detailRes = await service.call("curate", {
+      op: "get_session_detail",
+      sessionId: "s-child",
+    });
+    assert.equal(detailRes.ok, true);
+    const d = detailRes.value;
+    assert.equal(d.decision, "优先采用 mcp-server-jdbc 桥接方案");
+    assert.equal(d.tags.length, 5, "tags must cap at 5");
+    assert.equal(d.files.length, 5, "files must cap at 5");
+    assert.equal(d.files.includes("DBeaver.app"), false, "noisy .app bundle must be filtered");
+    assert.equal(
+      d.files.some((f) => f.endsWith("code_repository") || f.endsWith("mem-poc")),
+      false,
+      "directories without extension must be filtered",
+    );
+    assert.equal(
+      d.files.filter((f) => f.endsWith("repair.py")).length,
+      1,
+      "duplicate basenames must be deduplicated",
+    );
+    assert.equal(d.agents.length, 1, "multiple edges to same external session must be deduplicated");
+    assert.equal(d.links.length, 5, "links must cap at 5");
+    assert.equal(d.links[0].kind, "repo");
+    assert.equal(d.links[0].label, "dbeaver/dbeaver");
+    assert.equal(d.links[1].kind, "doc");
+    assert.equal(d.identifiers.length, 5, "identifiers must cap at 5");
+    assert.ok(d.identifiers.some((x) => x.kind === "table" && x.label === "user_orders"));
+    assert.ok(d.identifiers.some((x) => x.kind === "api" && x.label === "/api/v1/mcp/tools"));
+    assert.equal(d.lineage.length, 1);
+    assert.equal(d.lineage[0].sessionId, "s-parent");
+    assert.equal(d.lineage[0].direction, "parent");
+
+    const blockedRes = await service.call("curate", {
+      op: "get_session_detail",
+      sessionId: "s-optout",
+    });
+    assert.equal(blockedRes.ok, false);
+
+    await store.close();
+  });
 });
 

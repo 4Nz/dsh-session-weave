@@ -81,6 +81,7 @@ const SQL_TABLE_STOPWORDS = new Set([
   "default",
 ]);
 const MIME_PREFIX_RE = /^(?:application|text|image|audio|video|font|multipart)\//i;
+const NOISY_APP_OR_BINARY_RE = /\.(?:app|dmg|pkg|exe|msi|dll|so|dylib)$/i;
 
 interface CuratedRule {
   re: RegExp;
@@ -200,6 +201,7 @@ export function extractRuleEntities(
         kindFamily: "natural",
         provenance: "rule",
         confidence: 0.92,
+        metadata: { customKeyword: true },
       });
     }
   }
@@ -246,7 +248,7 @@ export function extractRuleEntities(
     const rawPath = m[1];
     if (!rawPath) continue;
     const p = rawPath.replace(/\\/g, "/");
-    if (p.startsWith("http") || MIME_PREFIX_RE.test(p)) continue;
+    if (p.startsWith("http") || MIME_PREFIX_RE.test(p) || NOISY_APP_OR_BINARY_RE.test(p)) continue;
     foundFiles.add(p);
     if (foundFiles.size >= 10) break;
   }

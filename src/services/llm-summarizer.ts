@@ -161,8 +161,8 @@ function parseSummaryJson(raw: string): { summary: string; decision: string } | 
       const decision = typeof obj.decision === "string" ? obj.decision.trim().replace(/\s+/g, " ") : "";
       if (summary) {
         return {
-          summary: redactSensitiveTokens(summary).slice(0, 130),
-          decision: redactSensitiveTokens(decision).slice(0, 90),
+          summary: redactSensitiveTokens(summary).slice(0, 180),
+          decision: redactSensitiveTokens(decision).slice(0, 100),
         };
       }
     } catch {
@@ -172,7 +172,7 @@ function parseSummaryJson(raw: string): { summary: string; decision: string } | 
 
   const plain = redactSensitiveTokens(cleaned.replace(/^["'「]|["'」]$/g, "").replace(/\s+/g, " ").trim());
   if (!plain) return null;
-  return { summary: plain.slice(0, 130), decision: "" };
+  return { summary: plain.slice(0, 180), decision: "" };
 }
 
 /**

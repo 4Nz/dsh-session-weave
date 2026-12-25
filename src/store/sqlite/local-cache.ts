@@ -117,11 +117,11 @@ export function upsertSessionSummary(rt: SqliteStoreRuntime, rec: SessionSummary
     const filesJson = JSON.stringify(rec.files ?? []);
     const seq = rec.capturedThroughSeq ?? 0;
 
-    // 若该会话已存在同 seq 或更新的 LLM 摘要缓存，重建/回填时自动保留 AI 摘要，避免浪费 Token
+    // 若该会话已存在有效的 LLM 摘要缓存，始终保留 AI 摘要与结论不被新轮次规则片段覆盖（静候空闲 LLM 自动刷新）
     const cachedLlm = db
       .prepare("SELECT through_seq, summary, decision FROM llm_summary_cache WHERE session_id = ?")
       .get(rec.sessionId) as { through_seq: number; summary: string; decision: string } | undefined;
-    const useCachedLlm = Boolean(cachedLlm && cachedLlm.summary && cachedLlm.through_seq >= seq);
+    const useCachedLlm = Boolean(cachedLlm && cachedLlm.summary.trim());
     const finalSummary = useCachedLlm ? cachedLlm!.summary : rec.summary;
     const finalDecision = useCachedLlm ? cachedLlm!.decision : rec.decision;
 
@@ -294,7 +294,12 @@ export function getSessionSummaries(
   const rows = rt
     .getDb()
     .prepare(`
-      SELECT ss.*, COALESCE(gs.archived, 0) AS archived, CASE WHEN lc.session_id IS NOT NULL AND lc.summary <> '' THEN 'llm' ELSE 'rule' END AS summary_source
+      SELECT
+        ss.*,
+        CASE WHEN lc.session_id IS NOT NULL AND lc.summary <> '' THEN lc.summary ELSE ss.summary END AS effective_summary,
+        CASE WHEN lc.session_id IS NOT NULL AND lc.summary <> '' THEN lc.decision ELSE ss.decision END AS effective_decision,
+        COALESCE(gs.archived, 0) AS archived,
+        CASE WHEN lc.session_id IS NOT NULL AND lc.summary <> '' THEN 'llm' ELSE 'rule' END AS summary_source
       FROM session_summaries ss
       LEFT JOIN graph_sessions gs ON gs.session_id = ss.session_id
       LEFT JOIN llm_summary_cache lc ON lc.session_id = ss.session_id
@@ -309,8 +314,8 @@ export function getSessionSummaries(
       sessionId: String(r.session_id),
       workspaceId: String(r.workspace_id),
       title: String(r.title),
-      summary: String(r.summary),
-      decision: String(r.decision),
+      summary: String(r.effective_summary ?? r.summary),
+      decision: String(r.effective_decision ?? r.decision),
       tagsText: String(r.tags_text),
       files: JSON.parse(String(r.files_json ?? "[]")),
       capturedThroughSeq: Number(r.captured_through_seq),

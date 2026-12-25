@@ -143,6 +143,7 @@ export interface EntitySummary {
   scopeKey: string;
   sessionCount: number;
   pinned?: boolean;
+  manual?: boolean;
   metadata?: Record<string, unknown>;
 }
 

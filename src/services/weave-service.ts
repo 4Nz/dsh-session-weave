@@ -16,6 +16,7 @@ import {
   isEphemeralWorkspacePath,
   type BackfillResult,
   type DshSessionIndexer,
+  type DshSessionQueryLike,
   type DshWorkspaceRegistryLike,
 } from "../indexer/session-sync.js";
 import { normalizeWorkspacePath, redactSensitiveTokens } from "../shared/event-text.js";
@@ -64,6 +65,7 @@ export interface WeaveServiceOptions {
   store: SqliteGraphStore;
   conchAdapter?: ConchSnapshotAdapter;
   sessionIndexer?: DshSessionIndexer;
+  sessionQuery?: DshSessionQueryLike;
   settingsStore?: WeaveSettingsStore;
   nativeSearch?: NativeSearchProvider;
   workspaceRegistry?: DshWorkspaceRegistryLike;
@@ -78,6 +80,7 @@ export class WeaveService {
   private readonly resolver: EntityResolver;
   private readonly conchAdapter?: ConchSnapshotAdapter;
   private readonly sessionIndexer?: DshSessionIndexer;
+  private readonly sessionQuery?: DshSessionQueryLike;
   private readonly settingsStore: WeaveSettingsStore;
   private readonly nativeSearch?: NativeSearchProvider;
   private readonly workspaceRegistry?: DshWorkspaceRegistryLike;
@@ -97,6 +100,7 @@ export class WeaveService {
     this.resolver = new EntityResolver(opts.store);
     this.conchAdapter = opts.conchAdapter;
     this.sessionIndexer = opts.sessionIndexer;
+    this.sessionQuery = opts.sessionQuery;
     this.settingsStore =
       opts.settingsStore ??
       new WeaveSettingsStore(null, {
@@ -481,9 +485,11 @@ export class WeaveService {
 
         case "top_entities": {
           const wsId = typeof p.workspaceId === "string" && p.workspaceId ? p.workspaceId : null;
-          const limit = clampInt(p.limit, 1, 100, 20);
+          const limit = clampInt(p.limit, 1, 100, 50);
           const kindFilter = typeof p.kindFilter === "string" ? p.kindFilter : undefined;
-          const entities = await this.store.listWorkspaceTopEntities(wsId, limit, kindFilter);
+          const entities = await this.store.listWorkspaceTopEntities(wsId, limit, kindFilter, {
+            customKeywords: this.settingsStore.get().customKeywords,
+          });
           return { ok: true, value: { entities } };
         }
 
@@ -589,6 +595,7 @@ export class WeaveService {
         case "curate": {
           return handleCurateRpc(p, {
             store: this.store,
+            sessionQuery: this.sessionQuery,
             llmSummarizer: this.llmSummarizer,
             isSessionOptOut: (sid) => this.isSessionOptOut(sid),
             setStagedRefs: (targetSid, refs) => this.setStagedRefs(targetSid, refs),
@@ -639,6 +646,17 @@ export class WeaveService {
             if (!prevOptOut.has(wsId)) {
               this.store.purgeWorkspaceData(wsId);
               this.llmSummarizer?.cancelPendingForWorkspace(wsId);
+            }
+          }
+          // 自定义关键词或 L2 实体提取开关变更时，立即对存量会话做一次无损规则重扫（保留 LLM 摘要与人工整理）
+          const keywordsChanged =
+            JSON.stringify(prevSettings.customKeywords) !== JSON.stringify(updated.customKeywords);
+          const l2Changed = prevSettings.enableL2Identifiers !== updated.enableL2Identifiers;
+          if ((keywordsChanged || l2Changed) && this.sessionIndexer) {
+            try {
+              await this.sessionIndexer.syncAllSessions({ forceFull: true });
+            } catch {
+              // 存量规则补扫失败不影响配置保存返回
             }
           }
           return { ok: true, value: { settings: updated } };

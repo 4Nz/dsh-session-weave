@@ -63,9 +63,17 @@ export async function getSessionEntities(
     session_cnt: number;
   }>;
 
+  const seenPerSession = new Map<string, Set<string>>();
   for (const r of rows) {
     const list = (out[r.session_id] ??= []);
     if (list.length >= limit) continue;
+    let seen = seenPerSession.get(r.session_id);
+    if (!seen) {
+      seen = new Set<string>();
+      seenPerSession.set(r.session_id, seen);
+    }
+    if (seen.has(r.id)) continue;
+    seen.add(r.id);
     list.push({
       id: r.id,
       kindFamily: r.kind_family,
@@ -85,24 +93,48 @@ export async function listWorkspaceTopEntities(
   workspaceId: string | null,
   limit: number,
   kindFilter?: string,
+  opts?: { customKeywords?: string[] },
 ): Promise<EntitySummary[]> {
   const db = rt.getDb();
   const kf = kindFilter && kindFilter !== "all" ? kindFilter : "";
+  const customKwLower = (opts?.customKeywords ?? [])
+    .map((k) => k.trim().toLowerCase())
+    .filter(Boolean);
+  const customKwJson = JSON.stringify(customKwLower);
   const rows = workspaceId
     ? (db
         .prepare(`
-          SELECT ent.id, ent.kind_family, ent.kind, ent.canonical_name, ent.scope_key,
-                 ent.metadata_json, st.session_cnt
+          SELECT
+            ent.id,
+            ent.kind_family,
+            ent.kind,
+            ent.canonical_name,
+            ent.scope_key,
+            ent.metadata_json,
+            st.session_cnt,
+            CASE
+              WHEN ent.provenance = 'manual'
+                OR json_extract(ent.metadata_json, '$.customKeyword') = 1
+                OR LOWER(ent.canonical_name) IN (SELECT value FROM json_each(:customKwJson))
+                OR EXISTS (
+                  SELECT 1 FROM edges em
+                  JOIN graph_sessions gsm ON gsm.session_id = em.src_id
+                  WHERE em.dst_type = 'entity' AND em.dst_id = ent.id
+                    AND em.src_type = 'session' AND em.provenance = 'manual' AND em.suppressed = 0
+                    AND gsm.workspace_id = :wsId AND gsm.deleted = 0 AND gsm.opt_out = 0 AND gsm.archived = 0
+                )
+              THEN 1 ELSE 0
+            END AS is_custom
           FROM entity_ws_stats st
           JOIN entities ent ON ent.id = st.entity_id
-          WHERE st.workspace_id = ?
+          WHERE st.workspace_id = :wsId
             AND ent.status = 'active'
             AND ent.kind <> 'external_session'
-            AND (? = '' OR ent.kind = ?)
-          ORDER BY st.session_cnt DESC, ent.updated_at DESC
-          LIMIT ?
+            AND (:kf = '' OR ent.kind = :kf)
+          ORDER BY is_custom DESC, st.session_cnt DESC, ent.updated_at DESC
+          LIMIT :limit
         `)
-        .all(workspaceId, kf, kf, limit) as Array<Record<string, unknown>>)
+        .all({ wsId: workspaceId, kf, customKwJson, limit }) as Array<Record<string, unknown>>)
     : (db
         .prepare(`
           SELECT
@@ -112,17 +144,32 @@ export async function listWorkspaceTopEntities(
             ent.canonical_name,
             '' AS scope_key,
             MIN(ent.metadata_json) AS metadata_json,
-            SUM(st.session_cnt) AS session_cnt
+            SUM(st.session_cnt) AS session_cnt,
+            MAX(
+              CASE
+                WHEN ent.provenance = 'manual'
+                  OR json_extract(ent.metadata_json, '$.customKeyword') = 1
+                  OR LOWER(ent.canonical_name) IN (SELECT value FROM json_each(:customKwJson))
+                  OR EXISTS (
+                    SELECT 1 FROM edges em
+                    JOIN graph_sessions gsm ON gsm.session_id = em.src_id
+                    WHERE em.dst_type = 'entity' AND em.dst_id = ent.id
+                      AND em.src_type = 'session' AND em.provenance = 'manual' AND em.suppressed = 0
+                      AND gsm.deleted = 0 AND gsm.opt_out = 0 AND gsm.archived = 0
+                  )
+                THEN 1 ELSE 0
+              END
+            ) AS is_custom
           FROM entity_ws_stats st
           JOIN entities ent ON ent.id = st.entity_id
           WHERE ent.status = 'active'
             AND ent.kind <> 'external_session'
-            AND (? = '' OR ent.kind = ?)
+            AND (:kf = '' OR ent.kind = :kf)
           GROUP BY LOWER(ent.canonical_name)
-          ORDER BY session_cnt DESC, MAX(ent.updated_at) DESC
-          LIMIT ?
+          ORDER BY is_custom DESC, session_cnt DESC, MAX(ent.updated_at) DESC
+          LIMIT :limit
         `)
-        .all(kf, kf, limit) as Array<Record<string, unknown>>);
+        .all({ kf, customKwJson, limit }) as Array<Record<string, unknown>>);
 
   return rows.map((r) => ({
     id: String(r.id),
@@ -131,6 +178,7 @@ export async function listWorkspaceTopEntities(
     canonicalName: String(r.canonical_name),
     scopeKey: String(r.scope_key),
     sessionCount: Number(r.session_cnt),
+    manual: Number(r.is_custom) === 1,
     metadata: JSON.parse(String(r.metadata_json ?? "{}")),
   }));
 }
@@ -892,10 +940,72 @@ export async function queryGraphOverview(
     };
   });
 
-  return {
-    hubs: [...hubMap.values()],
-    sessions,
-    links,
-    totalAvailableSessions: Math.max(sessions.length, totalAvailableSessions),
-  };
+    return {
+      hubs: [...hubMap.values()],
+      sessions,
+      links,
+      totalAvailableSessions: Math.max(sessions.length, totalAvailableSessions),
+    };
+}
+
+export function getSessionLineage(
+  rt: SqliteStoreRuntime,
+  sessionId: string,
+  limit = 5,
+): Array<{
+  sessionId: string;
+  title: string;
+  relation: string;
+  direction: "parent" | "child";
+  archived: boolean;
+}> {
+  const sid = sessionId.trim();
+  if (!sid) return [];
+  const db = rt.getDb();
+  const safeLimit = clampInt(limit, 1, 10, 5);
+  const rows = db
+    .prepare(`
+      SELECT
+        CASE WHEN e.src_id = :sid THEN e.dst_id ELSE e.src_id END AS other_sid,
+        e.relation,
+        CASE WHEN e.src_id = :sid THEN 'parent' ELSE 'child' END AS direction,
+        COALESCE(ss.title, CASE WHEN e.src_id = :sid THEN e.dst_id ELSE e.src_id END) AS title,
+        COALESCE(gs.archived, 0) AS archived,
+        gs.updated_at
+      FROM edges e
+      JOIN graph_sessions gs ON gs.session_id = (CASE WHEN e.src_id = :sid THEN e.dst_id ELSE e.src_id END)
+      LEFT JOIN session_summaries ss ON ss.session_id = gs.session_id
+      WHERE e.src_type = 'session'
+        AND e.dst_type = 'session'
+        AND e.suppressed = 0
+        AND e.relation IN ('forked_from', 'subagent_of', 'side_of', 'rewound_from')
+        AND (e.src_id = :sid OR e.dst_id = :sid)
+        AND gs.deleted = 0
+        AND gs.opt_out = 0
+      ORDER BY CASE WHEN e.src_id = :sid THEN 0 ELSE 1 END, gs.updated_at DESC
+      LIMIT :limit
+    `)
+    .all({ sid, limit: safeLimit }) as Array<Record<string, unknown>>;
+
+  const seen = new Set<string>();
+  const out: Array<{
+    sessionId: string;
+    title: string;
+    relation: string;
+    direction: "parent" | "child";
+    archived: boolean;
+  }> = [];
+  for (const r of rows) {
+    const otherSid = String(r.other_sid);
+    if (!otherSid || otherSid === sid || seen.has(otherSid)) continue;
+    seen.add(otherSid);
+    out.push({
+      sessionId: otherSid,
+      title: String(r.title || otherSid),
+      relation: String(r.relation),
+      direction: r.direction === "parent" ? "parent" : "child",
+      archived: Number(r.archived) === 1,
+    });
+  }
+  return out;
 }

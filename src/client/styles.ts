@@ -50,24 +50,61 @@ export const WEAVE_CSS = `
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
-/* 左侧悬停卡片（简洁 AI 摘要 + 标签） */
+/* 左侧悬停卡片（严格贴合宿主外框宽度，完整展示 AI 摘要与结论，不向右溢出） */
 .sw-hover-box {
   margin-top: 8px;
   padding-top: 8px;
   border-top: 1px solid var(--sw-line);
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
   display: flex;
   flex-direction: column;
   gap: 8px;
+  overflow: hidden;
 }
 .sw-hover-summary {
   font-size: 12.5px;
   line-height: 1.55;
   color: var(--sw-body);
   display: -webkit-box;
-  -webkit-line-clamp: 4;
+  -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
   word-break: break-word;
+  overflow-wrap: anywhere;
+}
+.sw-hover-box .sw-hover-summary {
+  display: block;
+  -webkit-line-clamp: unset;
+  font-size: 12px;
+  line-height: 1.58;
+  max-height: 220px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+}
+.sw-hover-decision {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  max-width: 100%;
+  box-sizing: border-box;
+  padding: 5px 7px;
+  border-radius: var(--sw-r-control);
+  background: rgb(182 186 255 / 7%);
+  border: 1px solid rgb(182 186 255 / 16%);
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--sw-text);
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+.sw-hover-decision-k {
+  flex: none;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--sw-current);
 }
 .sw-tags {
   display: flex;
@@ -85,10 +122,82 @@ export const WEAVE_CSS = `
   background: var(--sw-raised);
   border: 1px solid var(--sw-line);
   color: var(--sw-body);
-  max-width: 180px;
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  box-sizing: border-box;
+}
+.sw-tag-btn {
+  cursor: pointer;
+  transition: background var(--sw-ease), border-color var(--sw-ease), color var(--sw-ease);
+}
+.sw-tag-btn:hover {
+  background: var(--sw-hover);
+  border-color: var(--sw-rim);
+  color: var(--sw-text);
+}
+.sw-link-chip {
+  text-decoration: none;
+  cursor: pointer;
+  transition: background var(--sw-ease), border-color var(--sw-ease), color var(--sw-ease);
+}
+.sw-link-chip:hover {
+  background: var(--sw-hover);
+  border-color: rgb(123 201 239 / 45%);
+  color: var(--sw-text);
+}
+.sw-chip-k {
+  flex: none;
+  font-size: 10px;
+  color: var(--sw-muted);
+  opacity: 0.9;
+}
+.sw-chip-v {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sw-inspector-decision {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  margin-top: 4px;
+  padding: 6px 8px;
+  border-radius: var(--sw-r-control);
+  background: rgb(182 186 255 / 7%);
+  border: 1px solid rgb(182 186 255 / 16%);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--sw-text);
+  word-break: break-word;
+}
+.sw-inspector-decision-k {
+  flex: none;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--sw-current);
+}
+.sw-lineage-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 5px 8px;
+  border-radius: var(--sw-r-control);
+  border: 1px solid var(--sw-line);
+  background: var(--sw-raised);
+  color: var(--sw-body);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--sw-ease), border-color var(--sw-ease), color var(--sw-ease);
+}
+.sw-lineage-item:hover {
+  background: var(--sw-hover);
+  border-color: var(--sw-rim);
+  color: var(--sw-text);
 }
 .sw-dot {
   width: 6px;
@@ -796,6 +905,14 @@ export const WEAVE_CSS = `
 .sw-entity-option {
   max-width: 176px;
   border: 1px solid var(--sw-line);
+}
+.sw-entity-custom {
+  border-color: rgb(182 186 255 / 34%);
+  background: rgb(182 186 255 / 7%);
+}
+.sw-entity-custom .sw-entity-hash {
+  color: var(--sw-current);
+  opacity: 0.95;
 }
 .sw-entity-name {
   min-width: 0;

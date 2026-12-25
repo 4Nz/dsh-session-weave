@@ -755,8 +755,9 @@ export class SqliteGraphStore implements GraphStore {
     workspaceId: string | null,
     limit: number,
     kindFilter?: string,
+    opts?: { customKeywords?: string[] },
   ): Promise<EntitySummary[]> {
-    return graphQueries.listWorkspaceTopEntities(this.rt, workspaceId, limit, kindFilter);
+    return graphQueries.listWorkspaceTopEntities(this.rt, workspaceId, limit, kindFilter, opts);
   }
 
   querySubgraph(query: SubgraphQuery): Promise<SubgraphResult> {
@@ -778,6 +779,19 @@ export class SqliteGraphStore implements GraphStore {
       getSessionSummaries: (ids) => this.getSessionSummaries(ids),
       getSessionMetaBatch: (ids) => this.getSessionMetaBatch(ids),
     });
+  }
+
+  getSessionLineage(
+    sessionId: string,
+    limit = 5,
+  ): Array<{
+    sessionId: string;
+    title: string;
+    relation: string;
+    direction: "parent" | "child";
+    archived: boolean;
+  }> {
+    return graphQueries.getSessionLineage(this.rt, sessionId, limit);
   }
 
   // ============== 本地索引缓存与中文小语料检索（委派至 sqlite/local-cache.ts） ==============

@@ -3,6 +3,7 @@ import type {
   AgentViewDto,
   OverviewPayloadDto,
   SearchHitDto,
+  SessionDetailDto,
   SubgraphEdgeDto,
   SubgraphEntityDto,
   SubgraphNodeDto,
@@ -200,6 +201,7 @@ export function WeaveOverlayModal(props: {
   const [wsFilter, setWsFilter] = React.useState<string>("");
   const [graphScope, setGraphScope] = React.useState<"overview" | "ego">("overview");
   const [entitiesExpanded, setEntitiesExpanded] = React.useState(false);
+  const [customExpanded, setCustomExpanded] = React.useState(false);
 
   // 独立状态：spotlightMode = "auto" | "all" | "node"（修复点击“显示全图”后自动回聚种子！）
   const [spotlightMode, setSpotlightMode] = React.useState<"auto" | "all" | "node">("auto");
@@ -276,6 +278,7 @@ export function WeaveOverlayModal(props: {
   const [maxRefs, setMaxRefs] = React.useState<number>(3);
   const [draftIds, setDraftIds] = React.useState<string[]>([]);
   const [summarizingSid, setSummarizingSid] = React.useState<string | null>(null);
+  const [inspectedDetail, setInspectedDetail] = React.useState<SessionDetailDto | null>(null);
   const [feedback, setFeedback] = React.useState<{ tone: "info" | "success" | "warning" | "danger"; text: string } | null>(null);
   const [refreshNonce, setRefreshNonce] = React.useState(0);
   const reqSeqRef = React.useRef(0);
@@ -556,7 +559,7 @@ export function WeaveOverlayModal(props: {
     void callWeaveRpc<{ entities: TopEntityView[] }>(props.rpc, "top_entities", {
       workspaceId: wsFilter || undefined,
       kindFilter: kindFilter === "all" ? undefined : kindFilter,
-      limit: 12,
+      limit: 50,
     }).then((res) => {
       if (!cancelled && res.ok && res.value) setTopEntities(res.value.entities);
     });
@@ -708,6 +711,39 @@ export function WeaveOverlayModal(props: {
     () => new Map(canvas.nodes.map((n) => [n.id, n])),
     [canvas.nodes],
   );
+
+  const inspectedSidForDetail = React.useMemo(() => {
+    if (!isOpen || snap.view !== "graph") return undefined;
+    if (inspectedNodeId && nodeById.has(inspectedNodeId)) {
+      return nodeById.get(inspectedNodeId)?.sessionId;
+    }
+    if (isEgo && centerSessionId) {
+      return nodeById.get(`sess:${centerSessionId}`)?.sessionId ?? centerSessionId;
+    }
+    if (!isEgo && spotlightMode !== "all" && targetSessionId && nodeById.has(`sess:${targetSessionId}`)) {
+      return targetSessionId;
+    }
+    return undefined;
+  }, [isOpen, snap.view, inspectedNodeId, nodeById, isEgo, centerSessionId, spotlightMode, targetSessionId]);
+
+  React.useEffect(() => {
+    if (!inspectedSidForDetail) {
+      setInspectedDetail(null);
+      return;
+    }
+    let cancelled = false;
+    void callWeaveRpc<SessionDetailDto>(props.rpc, "curate", {
+      op: "get_session_detail",
+      sessionId: inspectedSidForDetail,
+    }).then((res) => {
+      if (!cancelled && res.ok && res.value) {
+        setInspectedDetail(res.value);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [inspectedSidForDetail, props.rpc, refreshNonce]);
 
   if (!isOpen) return null;
 
@@ -1115,8 +1151,16 @@ export function WeaveOverlayModal(props: {
         : undefined)
     : undefined;
 
-  const visibleEntities = entitiesExpanded ? topEntities : topEntities.slice(0, 6);
-  const hiddenEntityCount = Math.max(0, topEntities.length - 6);
+  const hotEntities = topEntities.filter((e) => !e.manual);
+  const customEntities = topEntities.filter((e) => Boolean(e.manual));
+  const defaultHotCount = 6;
+  const defaultCustomCount = 8;
+  const visibleEntities = entitiesExpanded ? hotEntities : hotEntities.slice(0, defaultHotCount);
+  const hiddenEntityCount = Math.max(0, hotEntities.length - defaultHotCount);
+  const visibleCustomEntities = customExpanded
+    ? customEntities
+    : customEntities.slice(0, defaultCustomCount);
+  const hiddenCustomCount = Math.max(0, customEntities.length - defaultCustomCount);
   const visibleNodeTypes = new Set(canvas.nodes.map((n) => n.nodeType));
   const targetTitle = targetSessionId ? summaries[targetSessionId]?.title ?? shortWsName(targetSessionId) : "";
 
@@ -1340,8 +1384,8 @@ export function WeaveOverlayModal(props: {
               )
             : React.createElement("span", null),
         ),
-        // L3：独立一行的热门实体标签（默认 6 个 + 可展开/收起）
-        topEntities.length > 0 || kindFilter !== "all"
+        // L3：独立一行的热门实体标签（纯高频自动提取实体，默认 6 个 + 紧邻展开/收起按钮）
+        hotEntities.length > 0 || (customEntities.length === 0 && kindFilter !== "all")
           ? React.createElement(
               "div",
               { className: "sw-filter-level", role: "group", "aria-label": "热门实体" },
@@ -1380,19 +1424,70 @@ export function WeaveOverlayModal(props: {
                       { className: "sw-count" },
                       "该分类暂无实体",
                     ),
+                hiddenEntityCount > 0
+                  ? React.createElement(
+                      "button",
+                      {
+                        type: "button",
+                        className: "sw-link-btn",
+                        "aria-expanded": entitiesExpanded,
+                        onClick: () => setEntitiesExpanded((v) => !v),
+                      },
+                      entitiesExpanded ? "收起" : `更多 ${hiddenEntityCount}`,
+                    )
+                  : null,
               ),
-              hiddenEntityCount > 0
-                ? React.createElement(
+              React.createElement("span", null),
+            )
+          : null,
+        // L4：独立一行的自定义标签（用户手动添加的会话标签与设置里的自定义关键词，独立展示、不被热门实体挤占）
+        customEntities.length > 0
+          ? React.createElement(
+              "div",
+              { className: "sw-filter-level", role: "group", "aria-label": "自定义标签" },
+              React.createElement("span", { className: "sw-filter-lbl" }, "自定义标签"),
+              React.createElement(
+                "div",
+                { className: "sw-filter-items", "data-expanded": String(customExpanded) },
+                visibleCustomEntities.map((ent) => {
+                  const active = tagFilter === ent.canonicalName;
+                  return React.createElement(
                     "button",
                     {
+                      key: ent.id,
                       type: "button",
-                      className: "sw-link-btn",
-                      "aria-expanded": entitiesExpanded,
-                      onClick: () => setEntitiesExpanded((v) => !v),
+                      className: "sw-entity-option sw-entity-custom",
+                      title: `自定义标签 · ${ENTITY_KIND_LABELS[ent.kind] ?? "实体"}：${ent.canonicalName}（${ent.sessionCount} 条）`,
+                      "aria-pressed": active,
+                      onClick: () => {
+                        const next = active ? "all" : ent.canonicalName;
+                        setTagFilter(next);
+                        setAgentFilter("all");
+                        if (next !== "all") {
+                          setGraphScope("overview");
+                          setSpotlightMode("all");
+                        }
+                      },
                     },
-                    entitiesExpanded ? "收起" : `更多 ${hiddenEntityCount}`,
-                  )
-                : React.createElement("span", null),
+                    React.createElement("span", { className: "sw-entity-hash" }, "#"),
+                    React.createElement("span", { className: "sw-entity-name" }, ent.canonicalName),
+                    React.createElement("span", { className: "sw-count" }, ent.sessionCount),
+                  );
+                }),
+                hiddenCustomCount > 0
+                  ? React.createElement(
+                      "button",
+                      {
+                        type: "button",
+                        className: "sw-link-btn",
+                        "aria-expanded": customExpanded,
+                        onClick: () => setCustomExpanded((v) => !v),
+                      },
+                      customExpanded ? "收起" : `更多 ${hiddenCustomCount}`,
+                    )
+                  : null,
+              ),
+              React.createElement("span", null),
             )
           : null,
       ),
@@ -1496,6 +1591,7 @@ export function WeaveOverlayModal(props: {
                 inspectedCanvasNode,
                 inspectedSid,
                 inspectedSum,
+                inspectedDetail,
                 centerSessionId,
                 isEgo,
                 isMac,
@@ -1528,6 +1624,7 @@ export function WeaveOverlayModal(props: {
                   setGraphScope("overview");
                   setSpotlightMode("all");
                 },
+                onOpenTagEditor: props.onOpenTagEditor,
               }),
             ),
       ),

@@ -367,6 +367,7 @@ export class DshSessionIndexer {
             title,
             archived: isArchived,
             updatedAt,
+            forceReextract: forceFull,
           });
           indexed++;
         }
@@ -434,6 +435,7 @@ export class DshSessionIndexer {
     archived?: boolean;
     updatedAt: number;
     events?: DshSessionEventLike[];
+    forceReextract?: boolean;
   }): Promise<void> {
     if (this.disposed) return;
     const sid = params.header.id;
@@ -475,10 +477,11 @@ export class DshSessionIndexer {
       if (s > eventsMaxSeq) eventsMaxSeq = s;
     }
     const rewoundInPlace = eventsMaxSeq > 0 && prevCapturedSeq > 0 && eventsMaxSeq < prevCapturedSeq;
-    const isFreshExtraction = !existingSummary || rewoundInPlace;
+    const isFreshExtraction = Boolean(params.forceReextract) || !existingSummary || rewoundInPlace;
     const minSeq = isFreshExtraction ? forkSeq : Math.max(prevCapturedSeq, forkSeq);
 
     const incrementalTexts: string[] = [];
+    const incrementalUserTexts: string[] = [];
     const touchedFiles: string[] = [...(existingSummary?.files ?? [])];
     const conchRelayHits: ConchToolRelayHit[] = [];
     let maxSeq = minSeq;
@@ -493,6 +496,9 @@ export class DshSessionIndexer {
       const parsedMsg = extractSessionEventMessage(ev);
       if (parsedMsg) {
         incrementalTexts.push(...parsedMsg.chunks);
+        if (parsedMsg.role === "user") {
+          incrementalUserTexts.push(...parsedMsg.chunks);
+        }
       }
       const files = extractFilePathsFromEvent(ev);
       if (files.length > 0) touchedFiles.push(...files);
@@ -637,14 +643,15 @@ export class DshSessionIndexer {
       }
     }
 
-    // 5. 写入私有摘要与 trigram FTS 语料
+    // 5. 写入私有摘要与 trigram FTS 语料（无 AI 摘要时优先取用户意图片段并补省略号，避免半句原始助手碎碎念）
+    const snippetPool = incrementalUserTexts.length > 0 ? incrementalUserTexts : incrementalTexts;
+    const rawSnippet = snippetPool
+      .slice(-2)
+      .map((t) => t.replace(/\s+/g, " ").trim())
+      .filter(Boolean)
+      .join(" · ");
     const latestSnippet =
-      incrementalTexts
-        .slice(-3)
-        .map((t) => t.replace(/\s+/g, " ").trim())
-        .filter(Boolean)
-        .join(" · ")
-        .slice(0, 180) ||
+      (rawSnippet.length > 140 ? `${rawSnippet.slice(0, 139)}…` : rawSnippet) ||
       existingSummary?.summary ||
       resolvedTitle;
 
@@ -653,7 +660,7 @@ export class DshSessionIndexer {
       workspaceId,
       title: resolvedTitle,
       summary: latestSnippet,
-      decision: existingSummary?.decision || latestSnippet.slice(0, 120),
+      decision: existingSummary?.decision || "",
       tagsText: tagNames.join(" ") || existingSummary?.tagsText || "",
       files: finalFiles,
       capturedThroughSeq: maxSeq,

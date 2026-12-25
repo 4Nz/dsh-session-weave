@@ -946,6 +946,11 @@ function WeaveHoverSection(props: {
   const meta = props.hoverCache.get(props.sessionId);
   if (!meta || (!meta.summary && meta.tags.length === 0 && !(meta.agents?.length))) return null;
 
+  const showHoverDecision =
+    Boolean(meta.decision?.trim()) &&
+    meta.decision!.trim() !== (meta.summary ?? "").trim() &&
+    !(meta.summary ?? "").includes(meta.decision!.trim());
+
   return React.createElement(
     "div",
     { className: "sw-hover-box" },
@@ -961,6 +966,14 @@ function WeaveHoverSection(props: {
               )
             : null,
           meta.summary,
+        )
+      : null,
+    showHoverDecision
+      ? React.createElement(
+          "div",
+          { className: "sw-hover-decision" },
+          React.createElement("span", { className: "sw-hover-decision-k" }, "结论"),
+          React.createElement("span", null, meta.decision),
         )
       : null,
     meta.tags.length > 0 || (meta.agents && meta.agents.length > 0)

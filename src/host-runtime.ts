@@ -178,6 +178,7 @@ export function createWeaveHostRuntime(
     store,
     conchAdapter,
     sessionIndexer,
+    sessionQuery: ctx.sessionQuery,
     settingsStore,
     nativeSearch,
     workspaceRegistry: ctx.workspaceRegistry,
