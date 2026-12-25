@@ -258,6 +258,77 @@ export function WeaveSettingsPanel(props: {
           { style: { margin: "4px 0 0", color: "var(--sw-muted)", fontSize: 12.5 } },
           `跨会话脉络编织与上下文引用（不覆盖原生 ${shortcuts.nativeSearch}）`,
         ),
+        React.createElement(
+          "div",
+          { className: "sw-footer-actions", style: { marginTop: 8 } },
+          React.createElement(
+            "a",
+            {
+              className: "sw-footer-link sw-footer-star",
+              href: "https://github.com/4Nz/dsh-session-weave",
+              target: "_blank",
+              rel: "noopener noreferrer",
+              title: brand.isZh ? "在 GitHub 上为项目点 Star 支持" : "Star this project on GitHub",
+            },
+            React.createElement(
+              "svg",
+              {
+                width: 12,
+                height: 12,
+                viewBox: "0 0 16 16",
+                fill: "currentColor",
+                "aria-hidden": "true",
+              },
+              React.createElement("path", {
+                d: "M8 .25a.75.75 0 0 1 .673.418l1.882 3.815 4.21.612a.75.75 0 0 1 .416 1.279l-3.046 2.97.719 4.192a.751.751 0 0 1-1.088.791L8 12.347l-3.766 1.98a.75.75 0 0 1-1.088-.79l.72-4.194L.818 6.374a.75.75 0 0 1 .416-1.28l4.21-.611L7.327.668A.75.75 0 0 1 8 .25Z",
+              }),
+            ),
+            React.createElement("span", null, brand.isZh ? "Star 收藏" : "Star"),
+          ),
+          React.createElement(
+            "a",
+            {
+              className: "sw-footer-link",
+              href: (() => {
+                const platformLabel = detectMacPlatform()
+                  ? "macOS"
+                  : typeof navigator !== "undefined" && /win/i.test(navigator.userAgent || "")
+                    ? "Windows"
+                    : "Linux";
+                const body = [
+                  "### 问题描述 / 功能建议",
+                  "",
+                  "<!-- 请简要描述你遇到的问题或希望改进的点 -->",
+                  "",
+                  "### 运行环境",
+                  `- 操作系统：${platformLabel}`,
+                  "- 插件：@nz_in_dva/dsh-session-weave",
+                ].join("\n");
+                return `https://github.com/4Nz/dsh-session-weave/issues/new?body=${encodeURIComponent(body)}`;
+              })(),
+              target: "_blank",
+              rel: "noopener noreferrer",
+              title: brand.isZh ? "前往 GitHub 提交 Bug 反馈或功能建议" : "Open a GitHub issue for bugs or feature requests",
+            },
+            React.createElement(
+              "svg",
+              {
+                width: 12,
+                height: 12,
+                viewBox: "0 0 16 16",
+                fill: "currentColor",
+                "aria-hidden": "true",
+              },
+              React.createElement("path", {
+                d: "M8 9.5a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3Z",
+              }),
+              React.createElement("path", {
+                d: "M8 0a8 8 0 1 1 0 16A8 8 0 0 1 8 0ZM1.5 8a6.5 6.5 0 1 0 13 0 6.5 6.5 0 0 0-13 0Z",
+              }),
+            ),
+            React.createElement("span", null, brand.isZh ? "反馈 Issue" : "Report Issue"),
+          ),
+        ),
       ),
       React.createElement(
         "div",
@@ -542,32 +613,6 @@ export function WeaveSettingsPanel(props: {
                 void updateSettings(
                   { enableConchSync: next },
                   next ? "已开启跨 Agent 协同关联并完成同步" : "已关闭跨 Agent 协同关联并清理展示",
-                  false,
-                ),
-            }),
-          ),
-          React.createElement("div", { className: "sw-filter-divider" }),
-          React.createElement(
-            "div",
-            { className: "sw-setting-row" },
-            React.createElement(
-              "div",
-              null,
-              React.createElement("div", { style: { fontWeight: 500 } }, "关联同代码文件与数据表会话"),
-              React.createElement(
-                "div",
-                { style: { fontSize: 12, color: "var(--sw-muted)", marginTop: 2 } },
-                "开启后额外识别代码文件路径与 SQL 表名并建立关联",
-              ),
-            ),
-            React.createElement(ToggleSwitch, {
-              label: "关联同代码文件与数据表会话",
-              checked: settings.enableL2Identifiers,
-              disabled: busy,
-              onChange: (next) =>
-                void updateSettings(
-                  { enableL2Identifiers: next },
-                  next ? "已开启文件与表名关联并完成重提" : "已关闭文件与表名关联并清理展示",
                   false,
                 ),
             }),

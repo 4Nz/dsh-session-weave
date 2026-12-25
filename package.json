@@ -1,6 +1,6 @@
 {
   "name": "@nz_in_dva/dsh-session-weave",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "No past session sinks out of sight: weaves DSH conversations, files, Git branches, and cross-agent trails into a local knowledge web (macOS / Windows / Linux).",
   "icon": "./assets/icon.png",
   "keywords": [

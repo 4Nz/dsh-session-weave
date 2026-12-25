@@ -1574,6 +1574,40 @@ export const WEAVE_CSS = `
   background: var(--sw-line);
   margin: 3px 4px;
 }
+.sw-footer-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.sw-footer-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border-radius: var(--sw-r-control);
+  border: 1px solid var(--sw-line);
+  background: transparent;
+  color: var(--sw-body);
+  font-size: 12px;
+  line-height: 1.2;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background var(--sw-ease), border-color var(--sw-ease), color var(--sw-ease);
+}
+.sw-footer-link:hover {
+  background: var(--sw-hover);
+  border-color: var(--sw-line-strong);
+  color: var(--sw-text);
+}
+.sw-footer-star svg {
+  color: #e3b341;
+}
+.sw-footer-star:hover {
+  border-color: rgb(227 179 65 / 45%);
+  background: rgb(227 179 65 / 10%);
+}
 @media (prefers-reduced-motion: reduce) {
   :where(.sw-backdrop, .sw-settings) * {
     transition: none !important;

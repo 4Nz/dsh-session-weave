@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.1
+
+### Added
+- **Settings Header Quick Links**: Added lightweight `Star 收藏` (GitHub repository) and `反馈 Issue` (pre-filled OS & plugin template, zero private data) buttons right under the Settings panel header, with automatic zh/en locale switching.
+
+### Changed
+- **Settings Panel**: Temporarily hid the `关联同代码文件与数据表会话` (`enableL2Identifiers`) toggle from the UI to avoid slow full-pass extraction on large session histories (backend compatibility preserved, off by default).
+
 ## 0.1.0
 
 ### Added
