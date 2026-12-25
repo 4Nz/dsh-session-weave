@@ -5,6 +5,7 @@ import {
   findCurationEdgeForSession,
   type CanvasNode,
 } from "../graph-layout.js";
+import { getPlatformShortcuts } from "../platform.js";
 
 export interface OverlayNodeContextMenuProps {
   contextMenu: { node: CanvasNode; x: number; y: number };
@@ -65,6 +66,7 @@ export function OverlayNodeContextMenu(props: OverlayNodeContextMenuProps): Reac
     onMuteEntity,
   } = props;
 
+  const shortcuts = getPlatformShortcuts(isMac);
   const cn = contextMenu.node;
   const isDrafted = Boolean(cn.sessionId && draftIds.includes(cn.sessionId));
   const isSpotlighted = Boolean(!isEgo && spotlightMode === "node" && inspectedNodeId === cn.id);
@@ -108,9 +110,7 @@ export function OverlayNodeContextMenu(props: OverlayNodeContextMenuProps): Reac
                     disabled: cnArchived,
                     title: cnArchived
                       ? "已归档会话不支持直接打开"
-                      : isMac
-                        ? "打开并跳转到该 DSH 会话（⌘+单击）"
-                        : "打开并跳转到该 DSH 会话",
+                      : `打开并跳转到该 DSH 会话（${shortcuts.quickOpen}）`,
                     onClick: () => {
                       if (cnArchived) return;
                       onOpenSession(cn.sessionId!, cnArchived);
@@ -120,7 +120,7 @@ export function OverlayNodeContextMenu(props: OverlayNodeContextMenuProps): Reac
                   React.createElement(
                     "span",
                     { className: "sw-ctx-hint" },
-                    cnArchived ? "已归档" : isMac ? "⌘+单击" : "跳转",
+                    cnArchived ? "已归档" : shortcuts.quickOpen,
                   ),
                 )
               : null,

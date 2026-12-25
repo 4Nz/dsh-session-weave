@@ -504,17 +504,23 @@ export function searchLocalSummaries(
 export function purgeWorkspaceData(rt: SqliteStoreRuntime, workspaceId: string): void {
   const normWs = normalizeWorkspacePath(workspaceId);
   if (!normWs) return;
+  const normLower = normWs.toLowerCase();
+  const isWinDrive = /^[a-z]:(?:\/|$)/.test(normLower);
+  const matchClause = isWinDrive
+    ? "LOWER(rtrim(replace(workspace_id, '\\', '/'), '/')) = ? OR (cwd <> '' AND LOWER(rtrim(replace(cwd, '\\', '/'), '/')) = ?)"
+    : "rtrim(replace(workspace_id, '\\', '/'), '/') = ? OR (cwd <> '' AND rtrim(replace(cwd, '\\', '/'), '/') = ?)";
+  const matchVal = isWinDrive ? normLower : normWs;
   rt.withTx((db) => {
     db.prepare(`
       UPDATE graph_sessions SET opt_out = 1
-      WHERE rtrim(workspace_id, '/') = ? OR (cwd <> '' AND rtrim(cwd, '/') = ?)
-    `).run(normWs, normWs);
+      WHERE ${matchClause}
+    `).run(matchVal, matchVal);
     const ids = db
       .prepare(`
         SELECT session_id FROM graph_sessions
-        WHERE rtrim(workspace_id, '/') = ? OR (cwd <> '' AND rtrim(cwd, '/') = ?)
+        WHERE ${matchClause}
       `)
-      .all(normWs, normWs) as Array<{ session_id: string }>;
+      .all(matchVal, matchVal) as Array<{ session_id: string }>;
     const delSum = db.prepare("DELETE FROM session_summaries WHERE session_id = ?");
     const delFts = db.prepare("DELETE FROM fts_summary_trigram WHERE session_id = ?");
     const delLlm = db.prepare("DELETE FROM llm_summary_cache WHERE session_id = ?");

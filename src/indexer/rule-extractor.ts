@@ -50,7 +50,8 @@ const GENERIC_NOISE_IDENTIFIERS = new Set([
   "toolid",
 ]);
 
-const FILE_PATH_RE = /(?:^|[\s`"'(])(\/?[a-zA-Z0-9_.-]+(?:\/[a-zA-Z0-9_.-]+)+\.[a-zA-Z0-9]{1,8})/g;
+const FILE_PATH_RE =
+  /(?:^|[\s`"'(])((?:[A-Za-z]:[\\/]|\/)?[a-zA-Z0-9_.-]+(?:[\\/][a-zA-Z0-9_.-]+)+\.[a-zA-Z0-9]{1,8})/g;
 const CAMEL_OR_KEY_ID_RE = /\b([a-z][a-zA-Z0-9]{1,24}(?:Id|ID|Key|Token|Service|Worker|Pool))\b/g;
 // 仅匹配大写 SQL 关键字，避免英文口语（如 "import x from react" / "update the config"）误抽为数据表
 const SQL_TABLE_RE = /\b(?:FROM|JOIN|INTO|UPDATE)\s+`?([a-zA-Z_][a-zA-Z0-9_]{2,40})`?/g;
@@ -239,11 +240,13 @@ export function extractRuleEntities(
     }
   }
 
-  // 4. 文件路径（扫描已去噪文本，支持相对与绝对路径，排除 URL/MIME）
+  // 4. 文件路径（扫描已去噪文本，支持 POSIX 与 Windows 相对/绝对路径，排除 URL/MIME）
   const foundFiles = new Set<string>(input.files ?? []);
   for (const m of titleAndBody.matchAll(FILE_PATH_RE)) {
-    const p = m[1];
-    if (!p || p.startsWith("http") || MIME_PREFIX_RE.test(p)) continue;
+    const rawPath = m[1];
+    if (!rawPath) continue;
+    const p = rawPath.replace(/\\/g, "/");
+    if (p.startsWith("http") || MIME_PREFIX_RE.test(p)) continue;
     foundFiles.add(p);
     if (foundFiles.size >= 10) break;
   }

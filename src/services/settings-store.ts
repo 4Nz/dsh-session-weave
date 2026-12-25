@@ -201,7 +201,22 @@ export class WeaveSettingsStore {
     const tmp = `${this.filePath}.tmp.${process.pid}.${randomUUID()}`;
     try {
       writeFileSync(tmp, `${JSON.stringify(snapshot, null, 2)}\n`, { mode: 0o600 });
-      renameSync(tmp, this.filePath);
+      try {
+        renameSync(tmp, this.filePath);
+      } catch (renameErr) {
+        // Windows 下目标文件被杀毒/索引器短暂占用时 renameSync 可能抛 EPERM/EACCES/EBUSY，降级为覆盖写并清理临时文件
+        const code = (renameErr as NodeJS.ErrnoException)?.code;
+        if (process.platform === "win32" && (code === "EPERM" || code === "EACCES" || code === "EBUSY")) {
+          copyFileSync(tmp, this.filePath);
+          try {
+            unlinkSync(tmp);
+          } catch {
+            // Ignore temp file cleanup error
+          }
+        } else {
+          throw renameErr;
+        }
+      }
       try {
         chmodSync(this.filePath, 0o600);
       } catch {

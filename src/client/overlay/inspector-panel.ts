@@ -1,6 +1,7 @@
 import * as React from "react";
 import type { SummaryViewDto } from "../../shared/rpc-protocol.js";
 import { KIND_ACCENT_COLOR, formatRelationBadge, type CanvasNode } from "../graph-layout.js";
+import { getPlatformShortcuts } from "../platform.js";
 
 export interface OverlayInspectorPanelProps {
   inspectedCanvasNode: CanvasNode | null | undefined;
@@ -39,6 +40,8 @@ export function OverlayInspectorPanel(props: OverlayInspectorPanelProps): React.
     onFilterByEntity,
   } = props;
 
+  const shortcuts = getPlatformShortcuts(isMac);
+
   return React.createElement(
     "div",
     { className: "sw-inspector" },
@@ -69,7 +72,9 @@ export function OverlayInspectorPanel(props: OverlayInspectorPanelProps): React.
                       inspectedSid,
                       inspectedCanvasNode?.archived,
                     );
-                    return React.createElement(
+                    const shortcuts = getPlatformShortcuts(isMac);
+
+  return React.createElement(
                       "button",
                       {
                         type: "button",
@@ -77,9 +82,7 @@ export function OverlayInspectorPanel(props: OverlayInspectorPanelProps): React.
                         disabled: inspectedArchived,
                         title: inspectedArchived
                           ? "已归档会话不支持直接打开"
-                          : isMac
-                            ? "打开并跳转到该会话（节点上可 ⌘+单击）"
-                            : "打开并跳转到该会话",
+                          : `打开并跳转到该会话（节点上可 ${shortcuts.quickOpen}）`,
                         onClick: () => {
                           if (inspectedArchived) return;
                           onOpenSession(inspectedSid, inspectedArchived);
@@ -183,7 +186,7 @@ export function OverlayInspectorPanel(props: OverlayInspectorPanelProps): React.
                             React.createElement(
                               "span",
                               { key: f, className: "sw-tag sw-mono", title: f },
-                              f.split("/").pop() || f,
+                              f.split(/[\\/]+/).pop() || f,
                             ),
                           ),
                         ),

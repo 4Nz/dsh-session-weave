@@ -1,6 +1,7 @@
 import * as React from "react";
 import type { SearchHitDto } from "../../shared/rpc-protocol.js";
 import { KIND_ACCENT_COLOR } from "../graph-layout.js";
+import { getPlatformShortcuts, isQuickOpenClickEvent } from "../platform.js";
 
 export interface OverlayListViewProps {
   hits: SearchHitDto[];
@@ -35,6 +36,8 @@ export function OverlayListView(props: OverlayListViewProps): React.ReactElement
     onInspectGraph,
   } = props;
 
+  const shortcuts = getPlatformShortcuts(isMac);
+
   return React.createElement(
     "div",
     { className: "sw-list-scroll" },
@@ -49,7 +52,7 @@ export function OverlayListView(props: OverlayListViewProps): React.ReactElement
               key: h.sessionId,
               className: "sw-row",
               onClick: (e: React.MouseEvent) => {
-                if (isMac && e.metaKey && hasOpenSession) {
+                if (isQuickOpenClickEvent(e, isMac) && hasOpenSession) {
                   e.preventDefault();
                   onOpenSession(h.sessionId, rowArchived);
                   return;
@@ -129,9 +132,7 @@ export function OverlayListView(props: OverlayListViewProps): React.ReactElement
                       disabled: rowArchived,
                       title: rowArchived
                         ? "已归档会话不支持直接打开"
-                        : isMac
-                          ? "打开并跳转到该会话（⌘+单击）"
-                          : "打开并跳转到该会话",
+                        : `打开并跳转到该会话（${shortcuts.quickOpen}）`,
                       onClick: (e: React.MouseEvent) => {
                         e.stopPropagation();
                         if (rowArchived) return;

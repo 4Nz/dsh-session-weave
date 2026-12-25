@@ -19,6 +19,7 @@ import {
   openSessionSafely,
   resolveActiveSessionId,
 } from "./client/host-dom-adapter.js";
+import { detectMacPlatform, getPlatformShortcuts } from "./client/platform.js";
 import { ensureWeaveStyles } from "./client/styles.js";
 import {
   createOverlayController,
@@ -1000,12 +1001,13 @@ function WeaveRowActionButton(props: {
   composerBridge: ComposerBridge;
   getActiveSessionId: () => string | undefined;
 }) {
+  const openShortcut = getPlatformShortcuts(detectMacPlatform()).openOverlay;
   return React.createElement(
     "button",
     {
       type: "button",
       className: "sw-row-action-btn",
-      title: "在鲸织中查看关联 (⌘⇧G)",
+      title: `在鲸织中查看关联 (${openShortcut})`,
       "aria-label": "在鲸织中查看关联",
       onClick: (e: React.MouseEvent) => {
         e.stopPropagation();
@@ -1170,6 +1172,7 @@ function WeaveInputLeftButton(props: {
         )
       : null;
 
+  const openShortcut = getPlatformShortcuts(detectMacPlatform()).openOverlay;
   return React.createElement(
     React.Fragment,
     null,
@@ -1179,7 +1182,7 @@ function WeaveInputLeftButton(props: {
         ref: btnRef,
         type: "button",
         className: "sw-icon-btn",
-        title: "打开鲸织（Session Weave）关联并引用历史会话 (⌘⇧G)",
+        title: `打开鲸织（Session Weave）关联并引用历史会话 (${openShortcut})`,
         "aria-label": "打开鲸织（Session Weave）",
         onClick: () =>
           props.controller.open({

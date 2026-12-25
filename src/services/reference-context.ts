@@ -79,7 +79,7 @@ function groupIntoDialogueTurns(events: DshSessionEventLike[]): DialogueTurn[] {
 
 function shortWorkspace(ws?: string): string {
   if (!ws) return "";
-  const parts = ws.split("/").filter(Boolean);
+  const parts = ws.split(/[\\/]+/).filter(Boolean);
   return parts[parts.length - 1] || ws;
 }
 

@@ -4,6 +4,7 @@ import type {
   SettingsPayloadDto,
   WorkspaceViewDto,
 } from "../shared/rpc-protocol.js";
+import { detectMacPlatform, getPlatformShortcuts } from "./platform.js";
 import { callWeaveRpc, type DshRpcClient } from "./rpc.js";
 
 type HealthPayload = HealthPayloadDto;
@@ -34,7 +35,7 @@ function ToggleSwitch(props: {
 }
 
 function shortWorkspaceName(wsPath: string): string {
-  const parts = wsPath.split("/").filter(Boolean);
+  const parts = wsPath.split(/[\\/]+/).filter(Boolean);
   return parts[parts.length - 1] || wsPath;
 }
 
@@ -219,8 +220,8 @@ export function WeaveSettingsPanel(props: {
     ? `AI 摘要：可用${health.llm.model ? `（${health.llm.model}）` : ""} · 已梳理 ${llmProgress}`
     : `AI 摘要：未检测到宿主模型 · 已梳理 ${llmProgress}`;
 
-  const shortcutLabel =
-    typeof navigator !== "undefined" && /Mac/i.test(navigator.platform) ? "⌘⇧G" : "Ctrl+Shift+G";
+  const shortcuts = getPlatformShortcuts(detectMacPlatform());
+  const shortcutLabel = shortcuts.openOverlay;
 
   return React.createElement(
     "div",
@@ -241,7 +242,7 @@ export function WeaveSettingsPanel(props: {
         React.createElement(
           "p",
           { style: { margin: "4px 0 0", color: "var(--sw-muted)", fontSize: 12.5 } },
-          "跨会话脉络编织与上下文引用（不覆盖原生 ⌘K）",
+          `跨会话脉络编织与上下文引用（不覆盖原生 ${shortcuts.nativeSearch}）`,
         ),
       ),
       React.createElement(

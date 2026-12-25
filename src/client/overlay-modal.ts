@@ -30,6 +30,7 @@ import { OverlayGraphCanvas } from "./overlay/graph-canvas.js";
 import { OverlayInspectorPanel } from "./overlay/inspector-panel.js";
 import { OverlayListView } from "./overlay/list-view.js";
 import { OverlayNodeContextMenu } from "./overlay/node-context-menu.js";
+import { detectMacPlatform } from "./platform.js";
 import {
   callWeaveRpc,
   type ComposerBridge,
@@ -130,13 +131,6 @@ type SummaryView = SummaryViewDto;
 type TopEntityView = TopEntityViewDto;
 type WorkspaceView = WorkspaceViewDto;
 type AgentView = AgentViewDto;
-
-function detectMacPlatform(): boolean {
-  if (typeof navigator === "undefined") return false;
-  const nav = navigator as Navigator & { userAgentData?: { platform?: string } };
-  const raw = nav.userAgentData?.platform ?? navigator.platform ?? navigator.userAgent ?? "";
-  return /mac/i.test(raw);
-}
 
 function countExistingMentions(text: string): number {
   const ids = new Set<string>();

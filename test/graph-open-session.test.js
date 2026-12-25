@@ -6,7 +6,7 @@ import { SqliteGraphStore } from "../lib/store/sqlite-store.js";
 import { WeaveService } from "../lib/services/weave-service.js";
 import { hybridSearchSessions } from "../lib/indexer/search.js";
 
-describe("Graph node open-session: Mac Cmd+click & archived session guard", () => {
+describe("Graph node open-session: Mac Cmd+click, Win Alt+click & archived session guard", () => {
   it("propagates archived flag across summaries, search, subgraph, and overview", async () => {
     const store = new SqliteGraphStore(":memory:");
     await store.init();
@@ -58,7 +58,7 @@ describe("Graph node open-session: Mac Cmd+click & archived session guard", () =
     }
   });
 
-  it("supports Mac Cmd+click to open active sessions, shows Cmd+click hint, and disables opening archived sessions", () => {
+  it("supports Mac Cmd+click and Windows Alt+click to open active sessions, shows platform hints, and disables opening archived sessions", () => {
     const bundleCode = readFileSync(new URL("../lib/client.js", import.meta.url), "utf8");
     let loadedModule = null;
     vm.runInNewContext(bundleCode, {
@@ -238,13 +238,23 @@ describe("Graph node open-session: Mac Cmd+click & archived session guard", () =
     assert.equal(activeOpenItemMac.props.disabled, false);
     assert.equal(activeOpenItemMac.children[1].children[0], "⌘+单击");
 
-    // Non-Mac shows "跳转" hint
+    // Non-Mac (Windows/Linux) Alt+click opens active session, blocks archived session, and shows "Alt+单击" hint
+    const treeWin = renderModal(false);
+    const winNodeGroups = collect(treeWin, (n) => n.type === "g" && typeof n.props?.onContextMenu === "function");
+    const winActiveGroup = winNodeGroups.find((g) => g.props.key === "sess:s-ok");
+    const winArchivedGroup = winNodeGroups.find((g) => g.props.key === "sess:s-arch");
+    winActiveGroup.props.onClick({ metaKey: false, ctrlKey: false, altKey: true, shiftKey: false, preventDefault() {}, stopPropagation() {} });
+    assert.deepEqual(modalOpened, ["s-ok", "s-ok"], "Windows Alt+click must open active session");
+    winArchivedGroup.props.onClick({ metaKey: false, ctrlKey: false, altKey: true, shiftKey: false, preventDefault() {}, stopPropagation() {} });
+    assert.deepEqual(modalOpened, ["s-ok", "s-ok"], "Windows Alt+click must NOT open archived session");
+
+    winActiveGroup.props.onContextMenu({ clientX: 200, clientY: 200, preventDefault() {}, stopPropagation() {} });
     const treeActiveMenuNonMac = renderModal(false);
     const activeOpenItemNonMac = collect(
       treeActiveMenuNonMac,
       (n) => n.type === "button" && n.props?.role === "menuitem" && n.children?.[0]?.children?.[0] === "打开会话",
     )[0];
-    assert.equal(activeOpenItemNonMac.children[1].children[0], "跳转");
+    assert.equal(activeOpenItemNonMac.children[1].children[0], "Alt+单击");
 
     // Right-click on archived node -> menu item "打开会话" disabled with "已归档" hint
     archivedGroup.props.onContextMenu({ clientX: 200, clientY: 200, preventDefault() {}, stopPropagation() {} });
@@ -257,7 +267,7 @@ describe("Graph node open-session: Mac Cmd+click & archived session guard", () =
     assert.equal(archivedOpenItem.props.disabled, true);
     assert.equal(archivedOpenItem.children[1].children[0], "已归档");
     archivedOpenItem.props.onClick();
-    assert.deepEqual(modalOpened, ["s-ok"], "clicking disabled archived menu item must not open session");
+    assert.deepEqual(modalOpened, ["s-ok", "s-ok"], "clicking disabled archived menu item must not open session");
 
     // Inspector header also disables open button for archived session
     const inspectorBtns = collect(

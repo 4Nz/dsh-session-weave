@@ -10,17 +10,21 @@
 
 ---
 
-## 安装
+## 安装与升级
 
-要求：DeepSeek Harness `>=0.3.0-rc.1 <0.4.0`，Node.js `>=24.0.0`（使用内置 `node:sqlite`）。
+要求：DeepSeek Harness `>=0.3.0-rc.1 <0.4.0`，Node.js `>=24.0.0`（使用内置 `node:sqlite`，**支持 macOS / Windows / Linux**，无需 C++ 编译环境）。
 
-Web profile 用 CLI 安装：
+Web profile 用 CLI 安装 / 升级：
 
 ```bash
+# 安装
 dsh plugin --profile web add @nz_in_dva/dsh-session-weave
+
+# 升级到最新版本
+dsh plugin --profile web update @nz_in_dva/dsh-session-weave
 ```
 
-Desktop 端：侧栏 **插件 → 添加插件**，输入 `@nz_in_dva/dsh-session-weave`，安装完成后重启 DSH。重启后可从 **设置 → 鲸织** 进入插件。
+Desktop 端（macOS / Windows）：侧栏 **插件 → 添加插件**，输入 `@nz_in_dva/dsh-session-weave`，安装或更新完成后重启 DSH。重启后可从 **设置 → 鲸织** 进入插件。
 
 卸载：
 
@@ -28,12 +32,28 @@ Desktop 端：侧栏 **插件 → 添加插件**，输入 `@nz_in_dva/dsh-sessio
 dsh plugin --profile web remove @nz_in_dva/dsh-session-weave
 ```
 
-Desktop 端在插件页卸载并重启。插件数据保存在 `~/.dsh/plugins/session-weave/`，需要彻底清理时手动删除该目录即可（卸载后建议一并删除，下次安装会重新建立派生索引）。
+Desktop 端在插件页卸载并重启。插件数据目录：
+- macOS / Linux：`~/.dsh/plugins/session-weave/`
+- Windows：`%USERPROFILE%\.dsh\plugins\session-weave\`（若设置了 `DSH_HOME` 则位于 `%DSH_HOME%\plugins\session-weave\`）
+
+需要彻底清理时手动删除该目录即可（卸载后建议一并删除，下次安装会重新建立派生索引）。
+
+## 快捷键（macOS / Windows）
+
+| 功能 | macOS | Windows / Linux |
+| --- | --- | --- |
+| 打开 / 关闭鲸织浮窗 | `⌘⇧G` | `Ctrl+Shift+G` |
+| 画布 / 列表快速打开会话 | `⌘+单击` | `Alt+单击` |
+| 画布多选引用节点 | `Shift+单击`（或点节点右上角勾选） | `Ctrl+单击` / `Shift+单击`（或点节点右上角勾选） |
+| 织网历史后退 / 前进 | `⌘[` / `⌘]` 或触控板双指左右滑 | `Alt+←` / `Alt+→`（也兼容 `Ctrl+[` / `Ctrl+]`） |
+| 本地开发刷新客户端窗口 | `⌘R` | `Ctrl+R` |
+
+> 鲸织不会覆盖 DSH 宿主原生的 `⌘K` / `Ctrl+K` 搜索快捷键。
 
 ## 能做什么
 
 - **侧栏会话标签与悬停摘要**：在会话标题下方显示 2 行结论摘要、最多 3 个实体标签和协同 Agent 徽标；鼠标悬停会话卡片时显示最近一次 AI 摘要。
-- **交互式关系图谱（`⌘⇧G` / `Mod+Shift+G`）**：独立浮窗里查看会话的 1–2 跳关系，右侧检查器可看结论、决策与涉及文件，支持置顶、屏蔽边、合并实体、静音等整理操作，并把历史会话以原生 `@[标题](dsh-session:...)` 引用插入当前输入框。
+- **交互式关系图谱（`⌘⇧G` / `Ctrl+Shift+G`）**：独立浮窗里查看会话的 1–2 跳关系，右侧检查器可看结论、决策与涉及文件，支持置顶、屏蔽边、合并实体、静音等整理操作，并把历史会话以原生 `@[标题](dsh-session:...)` 引用插入当前输入框。
 - **原生 `@session` 引用**：自动统计当前草稿里已有的 `@session` 数量，按宿主 `maxReferences` 扣减剩余配额（默认最多 3 个），并转义标题里的 `]` / `)`，避免超出上限打断已接受的 turn。
 - **中文混合检索**：插件私有小语料走 `LIKE`（≤2 字）与 FTS5 `trigram`（≥3 字），叠加别名精确命中与原生 `ctx.sessionQuery.searchSessions`，后者不可用时自动降级。
 - **Conch 协同会话关联（可选）**：如果安装了同作者的 Conch（`~/.dsh/agent-relay/agent-relay.sqlite`），以只读快照 diff 的方式把跨 Agent 的转发/订阅关系织进会话图；未安装时静默跳过，不影响其他功能。
@@ -103,7 +123,7 @@ npm pack --dry-run   # 检查将发布哪些文件
 npm run dev:sync     # 构建并原子覆盖已安装目录的 host-runtime.js / client.js
 ```
 
-Host 会热重载运行时，客户端刷新窗口（`⌘R`）即可看到新 UI。发布模式默认关闭热重载。
+Host 会热重载运行时，客户端刷新窗口（macOS `⌘R` / Windows `Ctrl+R`）即可看到新 UI。发布模式默认关闭热重载。
 
 ### 目录结构
 

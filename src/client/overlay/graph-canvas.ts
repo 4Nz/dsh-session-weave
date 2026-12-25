@@ -8,6 +8,11 @@ import {
   type CanvasNode,
   type CanvasViewport,
 } from "../graph-layout.js";
+import {
+  getPlatformShortcuts,
+  isMultiSelectClickEvent,
+  isQuickOpenClickEvent,
+} from "../platform.js";
 
 export interface OverlayGraphCanvasProps {
   stageCanvasRef: React.RefObject<HTMLDivElement | null>;
@@ -108,6 +113,8 @@ export function OverlayGraphCanvas(props: OverlayGraphCanvasProps): React.ReactE
     onSwitchToList,
   } = props;
 
+  const shortcuts = getPlatformShortcuts(isMac);
+
   return React.createElement(
     "div",
     { className: "sw-graph-stage" },
@@ -128,7 +135,7 @@ export function OverlayGraphCanvas(props: OverlayGraphCanvasProps): React.ReactE
               className: "sw-nav-btn",
               disabled: !navState.canBack,
               "aria-label": "后退",
-              title: "后退（触控板双指右滑 / ⌘[）",
+              title: shortcuts.historyBackTitle,
               onClick: () => onNavigateHistory(-1),
             },
             "‹",
@@ -140,7 +147,7 @@ export function OverlayGraphCanvas(props: OverlayGraphCanvasProps): React.ReactE
               className: "sw-nav-btn",
               disabled: !navState.canForward,
               "aria-label": "前进",
-              title: "前进（触控板双指左滑 / ⌘]）",
+              title: shortcuts.historyForwardTitle,
               onClick: () => onNavigateHistory(1),
             },
             "›",
@@ -301,7 +308,9 @@ export function OverlayGraphCanvas(props: OverlayGraphCanvasProps): React.ReactE
                     ? "rgb(107 214 176 / 45%)"
                     : "rgb(255 255 255 / 22%)";
               const lblW = Math.max(48, e.label.length * 10 + 14);
-              return React.createElement(
+              const shortcuts = getPlatformShortcuts(isMac);
+
+  return React.createElement(
                 "g",
                 { key: e.id, opacity: dimmed ? 0.16 : 1, style: { pointerEvents: "none" } },
                 React.createElement("path", {
@@ -347,9 +356,7 @@ export function OverlayGraphCanvas(props: OverlayGraphCanvasProps): React.ReactE
               const isEntity =
                 n.nodeType === "service" || n.nodeType === "feature" || n.nodeType === "concept";
               const isNodeArchived = isSessionArchived(n.sessionId, n.archived);
-              const canQuickOpenOnMac = Boolean(
-                isMac && n.sessionId && hasOpenSession && !isNodeArchived,
-              );
+              const canQuickOpen = Boolean(n.sessionId && hasOpenSession && !isNodeArchived);
               const isCheckable =
                 selectionEnabled && Boolean(n.sessionId && n.sessionId !== targetSessionId);
               const isMultiSelectMode = selectionEnabled && draftIds.length > 0;
@@ -373,7 +380,9 @@ export function OverlayGraphCanvas(props: OverlayGraphCanvasProps): React.ReactE
                       ? "rgb(107 214 176 / 45%)"
                       : "rgb(255 255 255 / 14%)";
 
-              return React.createElement(
+              const shortcuts = getPlatformShortcuts(isMac);
+
+  return React.createElement(
                 "g",
                 {
                   key: n.id,
@@ -386,16 +395,15 @@ export function OverlayGraphCanvas(props: OverlayGraphCanvasProps): React.ReactE
                   onClick: (e: React.MouseEvent) => {
                     e.stopPropagation();
                     onClearContextMenu();
-                    if (isMac && e.metaKey && n.sessionId && hasOpenSession) {
+                    // 1) Mac ⌘+单击 / Win Alt+单击：直接打开并跳转到选中的 DSH 会话（已归档会话不允许点开）
+                    if (isQuickOpenClickEvent(e, isMac) && n.sessionId && hasOpenSession) {
                       e.preventDefault();
                       onSetInspectedNodeId(n.id);
                       onOpenSession(n.sessionId, isNodeArchived);
                       return;
                     }
-                    const multiSelectModifier = isMac
-                      ? e.shiftKey
-                      : e.metaKey || e.ctrlKey || e.shiftKey;
-                    if (multiSelectModifier && isCheckable && n.sessionId) {
+                    // 2) 多选：Mac Shift+单击 / Win Ctrl+单击或 Shift+单击
+                    if (isMultiSelectClickEvent(e, isMac) && isCheckable && n.sessionId) {
                       onSetInspectedNodeId(n.id);
                       onToggleDraft(n.sessionId);
                       return;
@@ -423,12 +431,12 @@ export function OverlayGraphCanvas(props: OverlayGraphCanvasProps): React.ReactE
                   null,
                   isNodeArchived
                     ? `${n.roleText}（已归档） · ${n.title}（已归档会话不支持直接打开 · 右键更多操作）`
-                    : canQuickOpenOnMac
+                    : canQuickOpen
                       ? isCheckable
-                        ? `${n.roleText} · ${n.title}（⌘+单击打开会话 · 点右上角勾选或 Shift+单击多选 · 双击进全局织网）`
-                        : `${n.roleText} · ${n.title}（⌘+单击打开会话 · 双击进全局织网 · 右键更多操作）`
+                        ? `${n.roleText} · ${n.title}（${shortcuts.quickOpen}打开会话 · 点右上角勾选或 ${shortcuts.multiSelect}多选 · 双击进全局织网）`
+                        : `${n.roleText} · ${n.title}（${shortcuts.quickOpen}打开会话 · 双击进全局织网 · 右键更多操作）`
                       : isCheckable
-                        ? `${n.roleText} · ${n.title}（点右上角勾选或 Ctrl+单击多选 · 双击进全局织网）`
+                        ? `${n.roleText} · ${n.title}（点右上角勾选或 ${shortcuts.multiSelect}多选 · 双击进全局织网）`
                         : `${n.roleText} · ${n.title}（双击进全局织网 · 右键更多操作）`,
                 ),
                 React.createElement("rect", {
@@ -721,12 +729,12 @@ export function OverlayGraphCanvas(props: OverlayGraphCanvasProps): React.ReactE
         selectionEnabled
           ? draftIds.length > 0
             ? `多选模式（已选 ${draftIds.length}/${remainingQuota}）· ${draftIds.length >= remainingQuota ? "已达上限 · 点已选节点可取消" : "点击其他节点继续勾选"} · Esc 退出`
-            : isMac && hasOpenSession
-              ? "⌘+单击打开会话 · 点右上角勾选多选 · 双击进全局织网 · 双指左右滑后退/前进"
-              : "点右上角勾选或 Ctrl+单击多选 · 双击进全局织网 · 双指左右滑后退/前进"
-          : isMac && hasOpenSession
-            ? "⌘+单击打开会话 · 单击聚焦/取消 · 双击进全局织网 · 右键更多操作"
-            : "单击聚焦/取消 · 双击进全局织网 · 右键更多操作 · 双指左右滑后退/前进",
+            : hasOpenSession
+              ? `${shortcuts.quickOpen}打开会话 · 点右上角勾选或 ${shortcuts.multiSelect}多选 · 双击进全局织网 · ${shortcuts.historyNavShort}`
+              : `点右上角勾选或 ${shortcuts.multiSelect}多选 · 双击进全局织网 · ${shortcuts.historyNavShort}`
+          : hasOpenSession
+            ? `${shortcuts.quickOpen}打开会话 · 单击聚焦/取消 · 双击进全局织网 · ${shortcuts.historyNavShort}`
+            : `单击聚焦/取消 · 双击进全局织网 · 右键更多操作 · ${shortcuts.historyNavShort}`,
       ),
     ),
   );

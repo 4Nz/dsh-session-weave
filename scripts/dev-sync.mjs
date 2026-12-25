@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -33,7 +33,23 @@ for (const file of filesToSync) {
   const content = readFileSync(srcPath);
   try {
     writeFileSync(tmpPath, content);
-    renameSync(tmpPath, dstPath);
+    try {
+      renameSync(tmpPath, dstPath);
+    } catch (renameErr) {
+      if (
+        process.platform === "win32" &&
+        ["EPERM", "EACCES", "EBUSY"].includes(renameErr?.code)
+      ) {
+        copyFileSync(tmpPath, dstPath);
+        try {
+          unlinkSync(tmpPath);
+        } catch {
+          // Ignore cleanup error
+        }
+      } else {
+        throw renameErr;
+      }
+    }
   } catch (err) {
     try {
       if (existsSync(tmpPath)) unlinkSync(tmpPath);
@@ -49,4 +65,5 @@ for (const file of filesToSync) {
 const elapsedMs = Date.now() - startedAt;
 console.log(`[dev:sync] 完成 (${elapsedMs}ms)`);
 console.log(`  - Host (host-runtime.js): 若插件 config 里设置了 hotReload: true 或 DSH_WEAVE_DEV_RELOAD=1，DSH 将在 ~200ms 内自动热重载`);
-console.log(`  - Client (client.js):     在 DSH 桌面端按 ⌘R 刷新窗口即可立即生效`);
+const refreshKey = process.platform === "darwin" ? "⌘R" : "Ctrl+R";
+console.log(`  - Client (client.js):     在 DSH 桌面端按 ${refreshKey} 刷新窗口即可立即生效`);

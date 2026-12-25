@@ -1,3 +1,4 @@
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { resolveDshHome } from "@deepseek-ai/dsh-home-paths";
 import { ConchSnapshotAdapter } from "./indexer/conch-adapter.js";
@@ -83,6 +84,15 @@ function extractHeaderFromSessionObj(session: unknown): DshSessionHeaderLike | n
   };
 }
 
+function expandHomePath(p: string): string {
+  const trimmed = p.trim();
+  if (trimmed === "~") return homedir();
+  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+    return join(homedir(), trimmed.slice(2));
+  }
+  return trimmed;
+}
+
 /**
  * 可热重载的 Host 运行时单元（由 tsdown 打包为单文件 ESM lib/host-runtime.js）。
  * 代理壳 src/index.ts 在文件变更时调用旧实例 dispose() 后动态 import 新版本。
@@ -93,10 +103,13 @@ export function createWeaveHostRuntime(
 ): WeaveHostRuntime {
   const dshHome = resolveDshHome();
   const dataDir = join(dshHome, "plugins", "session-weave");
-  const dbPath = config.dbPath ?? join(dataDir, "graph.db");
-  const settingsPath = config.settingsPath ?? join(dataDir, "settings.json");
-  const conchDbPath =
-    config.conchDbPath ?? join(dshHome, "agent-relay", "agent-relay.sqlite");
+  const dbPath = config.dbPath ? expandHomePath(config.dbPath) : join(dataDir, "graph.db");
+  const settingsPath = config.settingsPath
+    ? expandHomePath(config.settingsPath)
+    : join(dataDir, "settings.json");
+  const conchDbPath = config.conchDbPath
+    ? expandHomePath(config.conchDbPath)
+    : join(dshHome, "agent-relay", "agent-relay.sqlite");
 
   const settingsStore = new WeaveSettingsStore(settingsPath, {
     ...(config.enableConchSync !== undefined ? { enableConchSync: config.enableConchSync } : {}),

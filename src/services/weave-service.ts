@@ -18,7 +18,7 @@ import {
   type DshSessionIndexer,
   type DshWorkspaceRegistryLike,
 } from "../indexer/session-sync.js";
-import { redactSensitiveTokens } from "../shared/event-text.js";
+import { normalizeWorkspacePath, redactSensitiveTokens } from "../shared/event-text.js";
 import { clampInt } from "../shared/rpc-protocol.js";
 import { planMentionInsertion } from "./mention.js";
 import type { StagedRefMode, StagedSessionRef } from "./reference-context.js";
@@ -489,10 +489,11 @@ export class WeaveService {
 
         case "workspaces": {
           const rawWorkspaces = this.store.listWorkspaces();
-          const optOutSet = new Set(this.settingsStore.get().optOutWorkspaces);
+          const optOutList = this.settingsStore.get().optOutWorkspaces;
+          const isWsOptOut = (ws: string) => this.settingsStore.isOptOut(ws);
           const registered = this.workspaceRegistry?.list?.() ?? [];
           const shortName = (ws: string) => {
-            const parts = ws.split("/").filter(Boolean);
+            const parts = ws.split(/[\\/]+/).filter(Boolean);
             return parts[parts.length - 1] || ws;
           };
 
@@ -506,42 +507,50 @@ export class WeaveService {
           }>;
 
           if (registered.length > 0) {
-            // 对齐 DSH 宿主实际注册的工作区表，过滤临时目录、后台测试与孤立空目录
-            const titleByKey = new Map<string, string>();
-            const allowedKeys = new Set<string>();
+            // 对齐 DSH 宿主实际注册的工作区表，过滤临时目录、后台测试与孤立空目录（兼容 Windows 反斜杠与盘符大小写）
+            const titleByNormKey = new Map<string, string>();
+            const allowedNormKeys = new Set<string>();
             for (const reg of registered) {
               const p = reg.path?.trim();
               const id = reg.id?.trim();
               const title = reg.title?.trim() || (p ? shortName(p) : id || "");
               if (p) {
-                allowedKeys.add(p);
-                if (title) titleByKey.set(p, title);
+                const np = normalizeWorkspacePath(p);
+                allowedNormKeys.add(np);
+                if (title) titleByNormKey.set(np, title);
               }
               if (id) {
-                allowedKeys.add(id);
-                if (title) titleByKey.set(id, title);
+                const nid = normalizeWorkspacePath(id);
+                allowedNormKeys.add(nid);
+                if (title) titleByNormKey.set(nid, title);
               }
             }
-            const byWsId = new Map(rawWorkspaces.map((w) => [w.workspaceId, w]));
-            const mergedKeys = new Set<string>();
+            const byNormWsId = new Map(
+              rawWorkspaces.map((w) => [normalizeWorkspacePath(w.workspaceId), w]),
+            );
+            const mergedNormKeys = new Set<string>();
             workspaces = [];
             for (const w of rawWorkspaces) {
-              if (!allowedKeys.has(w.workspaceId) && !optOutSet.has(w.workspaceId)) continue;
-              if (w.sessionCount === 0 && !optOutSet.has(w.workspaceId)) continue;
-              mergedKeys.add(w.workspaceId);
+              const normId = normalizeWorkspacePath(w.workspaceId);
+              const optedOut = w.optOut || isWsOptOut(w.workspaceId);
+              if (!allowedNormKeys.has(normId) && !optedOut) continue;
+              if (w.sessionCount === 0 && !optedOut) continue;
+              mergedNormKeys.add(normId);
               workspaces.push({
                 ...w,
-                displayName: titleByKey.get(w.workspaceId) ?? shortName(w.workspaceId),
-                optOut: w.optOut || optOutSet.has(w.workspaceId),
+                displayName: titleByNormKey.get(normId) ?? shortName(w.workspaceId),
+                optOut: optedOut,
               });
             }
             // 已显式 opt-out 的注册工作区（派生库已清空）仍保留在设置页以便取消排除
-            for (const optId of optOutSet) {
-              if (mergedKeys.has(optId)) continue;
-              const existing = byWsId.get(optId);
+            for (const optId of optOutList) {
+              const normOpt = normalizeWorkspacePath(optId);
+              if (!normOpt || mergedNormKeys.has(normOpt)) continue;
+              mergedNormKeys.add(normOpt);
+              const existing = byNormWsId.get(normOpt);
               workspaces.push({
-                workspaceId: optId,
-                displayName: titleByKey.get(optId) ?? shortName(optId),
+                workspaceId: existing?.workspaceId ?? optId,
+                displayName: titleByNormKey.get(normOpt) ?? shortName(optId),
                 sessionCount: existing?.sessionCount ?? 0,
                 archivedCount: existing?.archivedCount ?? 0,
                 optOut: true,
@@ -554,12 +563,12 @@ export class WeaveService {
               .filter(
                 (w) =>
                   !isEphemeralWorkspacePath(w.workspaceId) &&
-                  (w.sessionCount > 0 || w.optOut || optOutSet.has(w.workspaceId)),
+                  (w.sessionCount > 0 || w.optOut || isWsOptOut(w.workspaceId)),
               )
               .map((w) => ({
                 ...w,
                 displayName: shortName(w.workspaceId),
-                optOut: w.optOut || optOutSet.has(w.workspaceId),
+                optOut: w.optOut || isWsOptOut(w.workspaceId),
               }));
           }
 

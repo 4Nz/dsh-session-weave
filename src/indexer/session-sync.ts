@@ -89,23 +89,27 @@ export function normalizeSessionOrigin(origin?: string): SessionOrigin {
 export function isEphemeralWorkspacePath(wsPath: string): boolean {
   const norm = wsPath.replace(/\\/g, "/").trim();
   if (!norm) return true;
+  const lower = norm.toLowerCase();
   if (
-    norm.startsWith("/var/folders/") ||
-    norm.startsWith("/private/var/folders/") ||
-    norm === "/tmp" ||
-    norm.startsWith("/tmp/") ||
-    norm === "/private/tmp" ||
-    norm.startsWith("/private/tmp/")
+    lower.startsWith("/var/folders/") ||
+    lower.startsWith("/private/var/folders/") ||
+    lower === "/tmp" ||
+    lower.startsWith("/tmp/") ||
+    lower === "/private/tmp" ||
+    lower.startsWith("/private/tmp/") ||
+    /^[a-z]:\/users\/[^/]+\/appdata\/local\/temp(?:\/|$)/.test(lower) ||
+    /^[a-z]:\/windows\/temp(?:\/|$)/.test(lower) ||
+    /^[a-z]:\/temp(?:\/|$)/.test(lower)
   ) {
     return true;
   }
   if (
-    norm.includes("/.openmausbot/") ||
-    norm.endsWith("/.dsh/bili-duty") ||
-    norm.includes("/.dsh/bili-duty/") ||
-    norm.endsWith("/.dsh/im") ||
-    norm.includes("/.dsh/im/") ||
-    norm.includes("/agent-relay/conversations/targeted-validation-")
+    lower.includes("/.openmausbot/") ||
+    lower.endsWith("/.dsh/bili-duty") ||
+    lower.includes("/.dsh/bili-duty/") ||
+    lower.endsWith("/.dsh/im") ||
+    lower.includes("/.dsh/im/") ||
+    lower.includes("/agent-relay/conversations/targeted-validation-")
   ) {
     return true;
   }

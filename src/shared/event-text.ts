@@ -1,12 +1,27 @@
 import type { DshSessionEventLike } from "../indexer/session-sync.js";
 
 /**
- * 归一化工作区路径（去除尾部多余斜杠，统一反斜杠），用于跨模块 opt-out 一致比对
+ * 归一化工作区路径（统一反斜杠为正斜杠、去除尾部多余斜杠、Windows 盘符前缀小写），用于跨平台 opt-out 一致比对
  */
 export function normalizeWorkspacePath(wsPath: string): string {
   const clean = wsPath.replace(/\\/g, "/").trim();
+  if (!clean) return "";
   if (clean === "/") return "/";
-  return clean.replace(/\/+$/, "");
+  const trimmed = clean.replace(/\/+$/, "");
+  // Windows 盘符路径（如 C:/Users/... 或 C:）统一小写盘符，避免 C:\repo 与 c:\repo 不匹配
+  if (/^[A-Za-z]:(?:\/|$)/.test(trimmed)) {
+    return `${trimmed[0].toLowerCase()}${trimmed.slice(1)}`;
+  }
+  return trimmed;
+}
+
+/**
+ * 跨平台提取路径最后一段（兼容 POSIX `/` 与 Windows `\`）
+ */
+export function basenameAnyPath(p: string): string {
+  if (!p) return "";
+  const parts = p.split(/[\\/]+/).filter(Boolean);
+  return parts[parts.length - 1] || p;
 }
 
 /**

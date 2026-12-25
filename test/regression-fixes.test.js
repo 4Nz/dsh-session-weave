@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { SqliteGraphStore } from "../lib/store/sqlite-store.js";
-import { DshSessionIndexer } from "../lib/indexer/session-sync.js";
+import { DshSessionIndexer, isEphemeralWorkspacePath } from "../lib/indexer/session-sync.js";
 import { ConchSnapshotAdapter } from "../lib/indexer/conch-adapter.js";
 import { hybridSearchSessions } from "../lib/indexer/search.js";
 import { extractRuleEntities } from "../lib/indexer/rule-extractor.js";
@@ -745,6 +745,71 @@ describe("Regression: Mention, Search, Resolver, Conch & Rule Extractor (Medium 
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("Regression: Windows paths, temp dirs, opt-out purge & file extraction", () => {
+  it("normalizes Windows drive paths, purges backslash workspaces, filters Windows temp dirs, and extracts Windows file paths", async () => {
+    // 1. 盘符大小写与反斜杠归一化
+    assert.equal(
+      normalizeWorkspacePath("C:\\Users\\Alice\\SecretRepo\\"),
+      "c:/Users/Alice/SecretRepo",
+    );
+
+    // 2. Windows 临时目录识别
+    assert.equal(isEphemeralWorkspacePath("C:\\Users\\Alice\\AppData\\Local\\Temp\\dsh-tmp-1"), true);
+    assert.equal(isEphemeralWorkspacePath("C:\\Windows\\Temp\\probe"), true);
+    assert.equal(isEphemeralWorkspacePath("C:\\Users\\Alice\\code\\my-app"), false);
+
+    // 3. opt-out & purgeWorkspaceData 兼容 Windows 反斜杠与盘符大小写
+    const store = new SqliteGraphStore(":memory:");
+    await store.init();
+    const settingsStore = new WeaveSettingsStore(null, {
+      optOutWorkspaces: ["c:/Users/Alice/SecretRepo/"],
+    });
+    assert.equal(settingsStore.isOptOut("C:\\Users\\Alice\\SecretRepo"), true);
+
+    await store.upsertSessions([
+      {
+        sessionId: "s-win-sec",
+        workspaceId: "C:\\Users\\Alice\\SecretRepo\\",
+        cwd: "C:\\Users\\Alice\\SecretRepo",
+        updatedAt: 1000,
+      },
+    ]);
+    store.upsertSessionSummary({
+      sessionId: "s-win-sec",
+      workspaceId: "C:\\Users\\Alice\\SecretRepo\\",
+      title: "Windows 敏感会话",
+      summary: "不应残留",
+      decision: "",
+      updatedAt: 1000,
+    });
+    store.purgeWorkspaceData("c:/Users/Alice/SecretRepo");
+    assert.deepEqual(store.getSessionSummaries(["s-win-sec"]), {});
+    assert.equal(store.getSessionMeta("s-win-sec")?.optOut, true);
+
+    // 4. 工作区短名在 Windows 反斜杠路径下正确提取末段目录名
+    const service = new WeaveService({ store, settingsStore });
+    const wsRes = await service.call("workspaces", {});
+    assert.equal(wsRes.ok, true);
+    const winWs = wsRes.value.workspaces.find((w) => w.optOut);
+    assert.equal(winWs?.displayName, "SecretRepo");
+
+    // 5. 规则抽取支持 Windows 路径并统一正斜杠
+    const { candidates } = extractRuleEntities(
+      {
+        sessionId: "s-win-files",
+        workspaceId: "C:\\repo\\app",
+        title: "修复 Windows 路径",
+        texts: ["修改了 C:\\repo\\src\\server.ts 和 src\\utils\\helper.ts"],
+      },
+      { enableL2Identifiers: true },
+    );
+    assert.ok(candidates.some((c) => c.kind === "file" && c.rawName === "C:/repo/src/server.ts"));
+    assert.ok(candidates.some((c) => c.kind === "file" && c.rawName === "src/utils/helper.ts"));
+
+    await store.close();
   });
 });
 

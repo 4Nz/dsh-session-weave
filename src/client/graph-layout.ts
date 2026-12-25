@@ -112,7 +112,7 @@ export function clampVisualText(text: string, maxUnits: number): string {
 }
 
 export function shortWsName(ws: string): string {
-  const parts = ws.split("/").filter(Boolean);
+  const parts = ws.split(/[\\/]+/).filter(Boolean);
   return parts[parts.length - 1] || ws;
 }
 

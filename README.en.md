@@ -10,17 +10,21 @@
 
 ---
 
-## Install
+## Install & Upgrade
 
-Requires DeepSeek Harness `>=0.3.0-rc.1 <0.4.0` and Node.js `>=24.0.0` (uses the built-in `node:sqlite`).
+Requires DeepSeek Harness `>=0.3.0-rc.1 <0.4.0` and Node.js `>=24.0.0` (uses the built-in `node:sqlite`; **supports macOS, Windows, and Linux** with zero native compilation).
 
-For a web profile, install from the CLI:
+For a web profile, install or upgrade from the CLI:
 
 ```bash
+# Install
 dsh plugin --profile web add @nz_in_dva/dsh-session-weave
+
+# Upgrade to latest
+dsh plugin --profile web update @nz_in_dva/dsh-session-weave
 ```
 
-On Desktop: open **Plugins → Add plugin**, enter `@nz_in_dva/dsh-session-weave`, then restart DSH. After restarting, open **Settings → 鲸织**.
+On Desktop (macOS / Windows): open **Plugins → Add plugin**, enter `@nz_in_dva/dsh-session-weave`, then restart DSH after installing or updating. After restarting, open **Settings → 鲸织**.
 
 Uninstall:
 
@@ -28,12 +32,28 @@ Uninstall:
 dsh plugin --profile web remove @nz_in_dva/dsh-session-weave
 ```
 
-On Desktop, remove it from the Plugins page and restart. Plugin data lives in `~/.dsh/plugins/session-weave/`; delete that folder for a clean removal (the derived index is rebuilt on the next install).
+On Desktop, remove it from the Plugins page and restart. Plugin data lives in:
+- macOS / Linux: `~/.dsh/plugins/session-weave/`
+- Windows: `%USERPROFILE%\.dsh\plugins\session-weave\` (or `%DSH_HOME%\plugins\session-weave\` when `DSH_HOME` is set)
+
+Delete that folder for a clean removal (the derived index is rebuilt on the next install).
+
+## Shortcuts (macOS / Windows)
+
+| Action | macOS | Windows / Linux |
+| --- | --- | --- |
+| Toggle Session Weave overlay | `⌘⇧G` | `Ctrl+Shift+G` |
+| Quick-open session in graph / list | `⌘+Click` | `Alt+Click` |
+| Multi-select nodes for `@session` | `Shift+Click` (or node check badge) | `Ctrl+Click` / `Shift+Click` (or node check badge) |
+| Graph history back / forward | `⌘[` / `⌘]` or trackpad swipe | `Alt+←` / `Alt+→` (also `Ctrl+[` / `Ctrl+]`) |
+| Refresh client window in dev | `⌘R` | `Ctrl+R` |
+
+> Session Weave never overrides DSH's native `⌘K` / `Ctrl+K` search shortcut.
 
 ## What it does
 
 - **Sidebar session tags and hover summaries**: two lines of conclusion, up to three entity tags, and a collaborating-agent badge under the session title; hovering a session card shows its latest AI summary.
-- **Interactive relationship graph (`⌘⇧G` / `Mod+Shift+G`)**: a standalone overlay with 1–2 hop relationships, a right-hand inspector for conclusions, decisions and files, plus curation (pin, suppress edge, merge entity, mute) and native `@[title](dsh-session:...)` reference insertion into the composer.
+- **Interactive relationship graph (`⌘⇧G` / `Ctrl+Shift+G`)**: a standalone overlay with 1–2 hop relationships, a right-hand inspector for conclusions, decisions and files, plus curation (pin, suppress edge, merge entity, mute) and native `@[title](dsh-session:...)` reference insertion into the composer.
 - **Native `@session` references**: counts existing mentions in the draft, honours the host `maxReferences` quota (3 by default), and escapes `]` / `)` in titles so an oversized reference never breaks an accepted turn.
 - **CJK hybrid search**: the plugin's private small corpus uses `LIKE` for ≤2-character queries and FTS5 `trigram` for ≥3 characters, layered with exact alias hits and native `ctx.sessionQuery.searchSessions` (gracefully skipped when unavailable).
 - **Optional Conch collaboration links**: when the same author's Conch plugin is installed (`~/.dsh/agent-relay/agent-relay.sqlite`), a read-only snapshot diff adds cross-agent relay/subscription relationships to the graph. Without Conch it stays quiet and everything else still works.
@@ -103,7 +123,7 @@ When working against a checkout linked into a profile, set `hotReload: true` in 
 npm run dev:sync     # build and atomically replace host-runtime.js / client.js in the installed folder
 ```
 
-The host hot-swaps its runtime; refresh the client window (`⌘R`) to pick up new UI. Release builds leave hot reload off by default.
+The host hot-swaps its runtime; refresh the client window (`⌘R` on macOS / `Ctrl+R` on Windows) to pick up new UI. Release builds leave hot reload off by default.
 
 ### Layout
 
