@@ -57,7 +57,7 @@ Delete that folder for a clean removal (the derived index is rebuilt on the next
 - **Native `@session` references**: counts existing mentions in the draft, honours the host `maxReferences` quota (3 by default), and escapes `]` / `)` in titles so an oversized reference never breaks an accepted turn.
 - **CJK hybrid search**: the plugin's private small corpus uses `LIKE` for ≤2-character queries and FTS5 `trigram` for ≥3 characters, layered with exact alias hits and native `ctx.sessionQuery.searchSessions` (gracefully skipped when unavailable).
 - **Optional Conch collaboration links**: when the same author's Conch plugin is installed (`~/.dsh/agent-relay/agent-relay.sqlite`), a read-only snapshot diff adds cross-agent relay/subscription relationships to the graph. Without Conch it stays quiet and everything else still works.
-- **Agent tools**: registers `read_weave_session` (read a referenced session's summary or full text on demand) and `manage_session_tags`.
+- **Agent query tools**: registers `search_weave_sessions` (CJK/entity hybrid search over past sessions), `get_weave_relations` (lineage / shared-entity / Conch-relay neighbours), `read_weave_session` (read a referenced session's summary or full text on demand), and `manage_session_tags`. The first two let the agent dig up past sessions without an `@session` reference.
 - **Pure-graph `GraphStore` SPI**: ships a single-file SQLite backend; third-party plugins can provide Kuzu / Neo4j and other backends through the Cordis `sessionGraphStoreProvider` service and verify them with `runGraphStoreConformanceSuite`.
 - **Native settings section**: health, index stats, Conch sync, L2 entities, custom keywords, workspace opt-out, index refresh, and signed JSON snapshot export.
 
@@ -67,7 +67,7 @@ Delete that folder for a clean removal (the derived index is rebuilt on the next
 - **Writes**: only `~/.dsh/plugins/session-weave/graph.db` (SQLite, `0o600`) and `settings.json` beside it. Exported snapshot JSON is written where you choose.
 - **Conch (optional)**: opens `~/.dsh/agent-relay/agent-relay.sqlite` read-only and never reads `content`/`body` columns. Override the path with `conchDbPath`.
 - **LLM summaries (on by default, can be disabled)**: uses DSH's configured default model (`ctx.get("llm")` + `agentDefaultModel`) and sends the latest `llmSummaryTurns` (5 by default) turns to that model. This sends session content to your model provider; disable **会话空闲自动概括与定时补漏** in **Settings → 鲸织** or opt out sensitive workspaces if you do not want that.
-- **Network**: the plugin makes no outbound requests and has no telemetry. Its HTTP routes live only on DSH's authenticated connection (`/api/session-weave/*`); there is no separate listening port.
+- **Network**: the plugin makes no outbound requests and has no telemetry. Its HTTP RPC routes live only on DSH's authenticated connection (`/api/session-weave/*`). The **optional MCP service** (off by default) listens on a loopback port for other agents and is never exposed to the internet.
 - **Workspace opt-out**: excluded workspaces are purged immediately and are not indexed again.
 - **L2 entity extraction**: off by default; when enabled it only runs local rules to add code file paths and SQL table names (up to 10 per session) and makes no extra model calls.
 
@@ -105,9 +105,23 @@ Usually unnecessary; advanced overrides go on the plugin row in the profile:
         defaultMaxReferences: 3
         # Local development only: watch lib/host-runtime.js and expose dev_reload
         hotReload: false
+        # Optional MCP service (off by default)
+        enableMcp: false
+        mcpHost: 127.0.0.1
+        mcpPort: 16800
 ```
 
 Other optional fields: `settingsPath`, `runtimeModulePath`.
+
+### MCP service (optional, for other agents)
+
+Set `enableMcp` to `true` and restart DSH; the plugin then starts a Streamable HTTP MCP server on `mcpHost:mcpPort` (default `127.0.0.1:16800`) at the `/mcp` path. It exposes three read-only tools backed by the same core logic and opt-out constraints as the DSH-native tools:
+
+- `search_weave_sessions`: CJK/entity hybrid search over past sessions;
+- `get_weave_relations`: lineage / shared-entity / Conch-relay neighbours;
+- `read_weave_session`: read a referenced session's transcript on demand.
+
+Claude Code, Codex, Antigravity, Hermes, Doubao, and other agents can point their MCP client at `http://127.0.0.1:16800/mcp` (DSH must be running). The port is bound to loopback only; it stops listening when the switch is off or the plugin is removed.
 
 ## Local development
 

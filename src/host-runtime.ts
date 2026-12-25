@@ -21,6 +21,12 @@ import {
   createReadWeaveSessionTool,
   type DshToolsServiceLike,
 } from "./services/reference-context.js";
+import {
+  createGetWeaveRelationsTool,
+  createSearchWeaveSessionsTool,
+  type WeaveAgentToolDeps,
+} from "./services/agent-tools.js";
+import { createWeaveMcpServer, type WeaveMcpRuntime } from "./mcp/server.js";
 import { WeaveSettingsStore } from "./services/settings-store.js";
 import {
   WeaveService,
@@ -42,6 +48,9 @@ export interface WeavePluginConfig {
   defaultMaxReferences?: number;
   hotReload?: boolean;
   runtimeModulePath?: string;
+  enableMcp?: boolean;
+  mcpHost?: string;
+  mcpPort?: number;
 }
 
 export interface HostContextLike {
@@ -214,9 +223,38 @@ export function createWeaveHostRuntime(
         }),
       );
       if (typeof disposeTagsTool === "function") eventDisposers.push(disposeTagsTool);
+
+      // 主动查询工具：检索历史会话 + 查看关系（只读，供 Agent 在无 @session 引用时也主动翻旧账）
+      const agentToolDeps: WeaveAgentToolDeps = { store, settingsStore, nativeSearch };
+      const disposeSearchTool = toolsSvc.register(createSearchWeaveSessionsTool(agentToolDeps));
+      if (typeof disposeSearchTool === "function") eventDisposers.push(disposeSearchTool);
+
+      const disposeRelationsTool = toolsSvc.register(createGetWeaveRelationsTool(agentToolDeps));
+      if (typeof disposeRelationsTool === "function") eventDisposers.push(disposeRelationsTool);
     }
   } catch (err) {
-    ctx.logger?.warn?.("[session-weave] register read_weave_session skipped: %s", String(err));
+    ctx.logger?.warn?.("[session-weave] register agent tools skipped: %s", String(err));
+  }
+
+  // 可选 MCP 服务：config.enableMcp === true 时在 127.0.0.1 暴露只读查询工具给其它 Agent
+  let mcpRuntime: WeaveMcpRuntime | null = null;
+  if (config.enableMcp === true) {
+    try {
+      mcpRuntime = createWeaveMcpServer(
+        { store, settingsStore, nativeSearch, sessionQuery: ctx.sessionQuery },
+        { host: config.mcpHost, port: config.mcpPort },
+      );
+      void mcpRuntime
+        .start()
+        .then(({ host, port }) => {
+          ctx.logger?.info?.("[session-weave] MCP server listening on http://%s:%d/mcp", host, port);
+        })
+        .catch((err) => {
+          ctx.logger?.warn?.("[session-weave] MCP server failed to start: %s", String(err));
+        });
+    } catch (err) {
+      ctx.logger?.warn?.("[session-weave] MCP server init failed: %s", String(err));
+    }
   }
 
   if (typeof ctx.on === "function") {
@@ -432,6 +470,13 @@ export function createWeaveHostRuntime(
         ]);
       } catch {
         // Ignore init error during teardown
+      }
+      if (mcpRuntime) {
+        try {
+          await mcpRuntime.close();
+        } catch {
+          // Ignore MCP teardown error
+        }
       }
       await store.close();
     },

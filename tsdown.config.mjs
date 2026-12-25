@@ -14,7 +14,13 @@ const CLIENT_EXTERNALS = [
 ];
 
 function isHostExternal(id) {
-  return id.startsWith("node:") || id.startsWith("@deepseek-ai/");
+  return (
+    id.startsWith("node:") ||
+    id.startsWith("@deepseek-ai/") ||
+    id.startsWith("@modelcontextprotocol/") ||
+    id === "zod" ||
+    id.startsWith("zod/")
+  );
 }
 
 export default defineConfig([

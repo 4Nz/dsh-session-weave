@@ -57,7 +57,7 @@ Desktop 端在插件页卸载并重启。插件数据目录：
 - **原生 `@session` 引用**：自动统计当前草稿里已有的 `@session` 数量，按宿主 `maxReferences` 扣减剩余配额（默认最多 3 个），并转义标题里的 `]` / `)`，避免超出上限打断已接受的 turn。
 - **中文混合检索**：插件私有小语料走 `LIKE`（≤2 字）与 FTS5 `trigram`（≥3 字），叠加别名精确命中与原生 `ctx.sessionQuery.searchSessions`，后者不可用时自动降级。
 - **Conch 协同会话关联（可选）**：如果安装了同作者的 Conch（`~/.dsh/agent-relay/agent-relay.sqlite`），以只读快照 diff 的方式把跨 Agent 的转发/订阅关系织进会话图；未安装时静默跳过，不影响其他功能。
-- **Agent 工具**：注册 `read_weave_session`（按需读取一条被引用会话的摘要或全文）与 `manage_session_tags`（整理会话标签）。
+- **Agent 主动查询工具**：注册 `search_weave_sessions`（按中文/实体混合检索历史会话）、`get_weave_relations`（查看某会话的谱系/共享实体/Conch relay 关联）、`read_weave_session`（按需读取一条被引用会话的摘要或全文）与 `manage_session_tags`（整理会话标签）。前两个让 Agent 无需 `@session` 引用即可主动翻旧账。
 - **纯图 `GraphStore` SPI**：内置单文件 SQLite 实现；第三方插件可通过 Cordis 服务 `sessionGraphStoreProvider` 提供 Kuzu / Neo4j 等后端，并用内置的 `runGraphStoreConformanceSuite` 做一致性验收。
 - **原生设置页**：健康度、索引统计、Conch 同步、L2 实体、自定义关键词、敏感工作区排除、刷新索引、导出带 SHA-256 校验和的 JSON 快照。
 
@@ -67,7 +67,7 @@ Desktop 端在插件页卸载并重启。插件数据目录：
 - **写入**：只写 `~/.dsh/plugins/session-weave/graph.db`（SQLite，`0o600`）与同目录的 `settings.json`。导出的快照 JSON 由用户自己选择保存位置。
 - **Conch（可选）**：只读打开 `~/.dsh/agent-relay/agent-relay.sqlite`，不读取 `content`/`body` 正文列；可通过配置 `conchDbPath` 改路径。
 - **LLM 摘要（默认开启，可关闭）**：使用 DSH 当前配置的默认模型（`ctx.get("llm")` + `agentDefaultModel`），把最近 `llmSummaryTurns`（默认 5）轮对话发给该模型做概括。这会把会话内容发送给你选定的模型提供商；不想外发时请到「设置 → 鲸织」关闭「会话空闲自动概括与定时补漏」，或排除敏感工作区。
-- **网络**：插件自身不发起外部请求，也不上报遥测。HTTP 路由只挂在 DSH 的 authenticated connection 上（`/api/session-weave/*`），没有独立监听端口。
+- **网络**：插件自身不发起外部请求，也不上报遥测。HTTP RPC 路由只挂在 DSH 的 authenticated connection 上（`/api/session-weave/*`）。**可选 MCP 服务**（默认关闭）启用后会在 `127.0.0.1` 监听一个本地端口供其它 Agent 调用，不对外网开放。
 - **工作区 Opt-Out**：可在设置页排除指定工作区，排除后其派生数据会立即清理，不再被索引。
 - **L2 实体提取**：默认关闭；开启后仅用规则从本地文本补代码文件路径与 SQL 表名（单会话最多 10 个），不额外调用模型。
 
@@ -105,9 +105,23 @@ Desktop 端在插件页卸载并重启。插件数据目录：
         defaultMaxReferences: 3
         # 仅本地开发用：显式打开后监听 lib/host-runtime.js 变更并挂 dev_reload
         hotReload: false
+        # 可选 MCP 服务（默认关闭）
+        enableMcp: false
+        mcpHost: 127.0.0.1
+        mcpPort: 16800
 ```
 
 其余可选字段：`settingsPath`、`runtimeModulePath`。
+
+### MCP 服务（可选，供其它 Agent 调用）
+
+把 `enableMcp` 设为 `true` 并重启 DSH 后，插件会在 `mcpHost:mcpPort`（默认 `127.0.0.1:16800`）启动一个 Streamable HTTP MCP 服务，端点路径为 `/mcp`。它暴露三个只读工具，与 DSH 原生工具共用同一套核心逻辑与 opt-out 约束：
+
+- `search_weave_sessions`：中文/实体混合检索历史会话；
+- `get_weave_relations`：查看会话的谱系 / 共享实体 / Conch relay 关联；
+- `read_weave_session`：按需读取被引用会话的原文。
+
+Claude Code / Codex / Antigravity / Hermes / 豆包 等 Agent 把 MCP 客户端指向 `http://127.0.0.1:16800/mcp` 即可调用（需 DSH 在运行）。该端口只绑定回环地址，不对外网开放；关闭开关或卸载插件后即停止监听。
 
 ## 本地开发
 
