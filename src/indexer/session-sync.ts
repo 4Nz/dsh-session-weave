@@ -46,19 +46,91 @@ export interface DshSessionQueryLike {
   readTitleSnapshots?(ids: string[]): Promise<DshTitleObservationLike[]>;
   readSession?(id: string): Promise<{ events?: DshSessionEventLike[]; header?: DshSessionHeaderLike } | null>;
   readSurface?(id: string): Promise<{ events?: DshSessionEventLike[]; header?: DshSessionHeaderLike } | null>;
-  searchSessions?(query: string, opts?: { limit?: number }): Promise<Array<Record<string, unknown>>>;
+  searchSessions?(
+    queryOrRequest: string | { query: string; limit?: number },
+    opts?: { limit?: number },
+  ): Promise<
+    | Array<Record<string, unknown>>
+    | { hits?: Array<Record<string, unknown>>; items?: Array<Record<string, unknown>> }
+  >;
+}
+
+export interface DshWorkspaceEnvironmentResourceLike {
+  kind?: string;
+  path?: string;
+}
+
+export interface DshWorkspaceEnvironmentLike {
+  id?: string;
+  resources?: readonly DshWorkspaceEnvironmentResourceLike[];
+}
+
+export interface DshWorkspaceEnvironmentStoreLike {
+  mainDirectory?(id: string): string;
+  get?(id: string): DshWorkspaceEnvironmentLike | undefined;
 }
 
 export interface DshRegisteredWorkspaceLike {
   id?: string;
   title?: string;
   path?: string;
+  defaultEnvironmentId?: string;
   sessionIds?: readonly string[];
 }
 
 export interface DshWorkspaceRegistryLike {
   archivedSessionIds?: readonly string[];
+  environments?: DshWorkspaceEnvironmentStoreLike;
   list?(): readonly DshRegisteredWorkspaceLike[];
+  resolveBySession?(sessionId: string): DshRegisteredWorkspaceLike | undefined;
+}
+
+/**
+ * 解析注册工作区关联的目录列表：
+ * - 兼容 DSH 0.3.x (v2): 直接读取 `reg.path`
+ * - 兼容 DSH 0.4.x (v3): 通过 `registry.environments.mainDirectory(defaultEnvironmentId)`
+ *   与 `registry.environments.get(defaultEnvironmentId).resources` 读取主目录与附加目录
+ */
+export function resolveRegisteredWorkspacePaths(
+  reg: DshRegisteredWorkspaceLike,
+  registry?: DshWorkspaceRegistryLike,
+): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const push = (raw?: string) => {
+    const trimmed = typeof raw === "string" ? raw.trim() : "";
+    if (!trimmed || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    out.push(trimmed);
+  };
+
+  push(reg.path);
+
+  const envId = typeof reg.defaultEnvironmentId === "string" ? reg.defaultEnvironmentId.trim() : "";
+  if (envId && registry?.environments) {
+    if (typeof registry.environments.mainDirectory === "function") {
+      try {
+        push(registry.environments.mainDirectory(envId));
+      } catch {
+        // Ignore missing environment id
+      }
+    }
+    if (typeof registry.environments.get === "function") {
+      try {
+        const env = registry.environments.get(envId);
+        if (Array.isArray(env?.resources)) {
+          for (const res of env.resources) {
+            if (!res || (res.kind !== undefined && res.kind !== "dir")) continue;
+            push(res.path);
+          }
+        }
+      } catch {
+        // Ignore environment lookup errors
+      }
+    }
+  }
+
+  return out;
 }
 
 export interface BackfillResult {

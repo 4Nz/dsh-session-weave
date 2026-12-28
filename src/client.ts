@@ -1628,14 +1628,50 @@ export function apply(ctx: ClientContextLike): void {
   let shortcutDisposer: (() => void) | undefined;
   try {
     const shortcuts = ctx.get?.("shortcuts") as
-      | { register?(opts: Record<string, unknown>): () => void }
+      | {
+          register?(command: {
+            readonly id: string;
+            readonly label: () => string;
+            readonly aliases: readonly string[];
+            readonly defaults: Readonly<
+              Partial<
+                Record<
+                  "desktop:macos" | "desktop:windows" | "desktop:linux" | "web:macos" | "web:windows",
+                  {
+                    readonly code: string;
+                    readonly modifiers: readonly ("primary" | "control" | "alt" | "shift" | "meta")[];
+                  }
+                >
+              >
+            >;
+            readonly regions: readonly ("page" | "editable" | "terminal")[];
+            readonly modals: readonly string[];
+            resolve(context: { region?: string; modal?: string | null }):
+              | { status: "handled"; run(): void }
+              | { status: "blocked"; reason: string }
+              | { status: "pass" };
+          }): () => void;
+        }
       | undefined;
     if (shortcuts && typeof shortcuts.register === "function") {
+      const binding = { code: "KeyG", modifiers: ["primary", "shift"] as const };
       shortcutDisposer = shortcuts.register({
         id: "session-weave.toggle-overlay",
-        key: "KeyG",
-        modifiers: ["primary", "shift"],
-        handler: toggleOverlay,
+        label: () => {
+          const b = getBrand();
+          return b.isZh ? `打开${b.shortName}` : `Open ${b.shortName}`;
+        },
+        aliases: ["session weave", "weave", "graph", "session graph", "鲸织"],
+        defaults: {
+          "desktop:macos": binding,
+          "desktop:windows": binding,
+          "desktop:linux": binding,
+          "web:macos": binding,
+          "web:windows": binding,
+        },
+        regions: ["page", "editable"],
+        modals: ["sidebar"],
+        resolve: () => ({ status: "handled", run: toggleOverlay }),
       });
     }
   } catch {

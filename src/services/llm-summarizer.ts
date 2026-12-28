@@ -17,6 +17,27 @@ export interface DshDefaultModelServiceLike {
   currentSelection?(): DshLlmModelSelection | undefined;
 }
 
+export interface DshVolatileLike<T> {
+  get?(): T;
+}
+
+export interface DshAuxiliaryModelServiceLike {
+  currentSelection?(): DshLlmModelSelection | undefined;
+  resolve?(
+    primary?:
+      | { provider: string; model: string }
+      | (() => Promise<{ provider: string; model: string } | undefined>),
+    signal?: AbortSignal,
+  ): Promise<{ route?: DshLlmModelSelection } | undefined>;
+  previewAutomatic?(
+    catalog: ReadonlyMap<string, readonly { id: string }[] | null>,
+  ): DshLlmModelSelection | "primary" | null;
+  config?: {
+    model?: DshVolatileLike<DshLlmModelSelection | "automatic"> | DshLlmModelSelection | "automatic";
+    candidates?: ReadonlyArray<DshLlmModelSelection>;
+  };
+}
+
 export interface DshLlmStreamChunk {
   type: string;
   text?: string;
@@ -45,6 +66,7 @@ export interface DshPreparedLlmCall {
 export interface DshLlmServiceLike {
   listProviders?(): ReadonlyArray<{ id: string; name?: string }>;
   listModels?(provider: string): Promise<ReadonlyArray<{ id: string; name?: string }>>;
+  isModelInCatalog?(provider: string, model: string): Promise<boolean>;
   prepareCall?(
     config: { provider: string; model: string },
     signal?: AbortSignal,
@@ -187,6 +209,7 @@ export class LlmSessionSummarizer {
   private readonly sessionQuery?: DshSessionQueryLike;
   private readonly getLlm: () => DshLlmServiceLike | undefined;
   private readonly getDefaultModel: () => DshDefaultModelServiceLike | undefined;
+  private readonly getAuxiliaryModel?: () => DshAuxiliaryModelServiceLike | undefined;
   private readonly getRecentTurns: () => number;
   private readonly inflight = new Map<string, Promise<LlmSummaryOutcome>>();
   private readonly idleTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -203,6 +226,7 @@ export class LlmSessionSummarizer {
     sessionQuery?: DshSessionQueryLike;
     getLlm: () => DshLlmServiceLike | undefined;
     getDefaultModel: () => DshDefaultModelServiceLike | undefined;
+    getAuxiliaryModel?: () => DshAuxiliaryModelServiceLike | undefined;
     getRecentTurns?: () => number;
   }) {
     this.store = opts.store;
@@ -210,6 +234,7 @@ export class LlmSessionSummarizer {
     this.sessionQuery = opts.sessionQuery;
     this.getLlm = opts.getLlm;
     this.getDefaultModel = opts.getDefaultModel;
+    this.getAuxiliaryModel = opts.getAuxiliaryModel;
     this.getRecentTurns = opts.getRecentTurns ?? (() => 5);
   }
 
@@ -274,7 +299,7 @@ export class LlmSessionSummarizer {
     pendingIdleCount: number;
   } {
     const llm = this.getLlm();
-    const sel = this.safeDefaultSelection();
+    const sel = this.safeExplicitAuxiliarySelection() ?? this.safeDefaultSelection();
     const available = Boolean(llm && typeof llm.prepareCall === "function");
     return {
       available,
@@ -399,12 +424,115 @@ export class LlmSessionSummarizer {
     }
   }
 
+  private normalizeRoute(sel: DshLlmModelSelection | null | undefined): { provider: string; model: string } | null {
+    const provider = typeof sel?.provider === "string" ? sel.provider.trim() : "";
+    const model = typeof sel?.model === "string" ? sel.model.trim() : "";
+    return provider && model ? { provider, model } : null;
+  }
+
+  private safeExplicitAuxiliarySelection(): { provider: string; model: string } | null {
+    try {
+      const aux = this.getAuxiliaryModel?.();
+      if (!aux) return null;
+      const direct = this.normalizeRoute(aux.currentSelection?.());
+      if (direct) return direct;
+      const rawModel = aux.config?.model;
+      const pref =
+        rawModel && typeof rawModel === "object" && "get" in rawModel && typeof rawModel.get === "function"
+          ? rawModel.get()
+          : rawModel;
+      if (pref && typeof pref === "object") {
+        return this.normalizeRoute(pref as DshLlmModelSelection);
+      }
+    } catch {
+      // Ignore auxiliary model read errors
+    }
+    return null;
+  }
+
+  private async resolveAuxiliaryRoute(
+    llm: DshLlmServiceLike,
+    signal?: AbortSignal,
+  ): Promise<{ provider: string; model: string } | null> {
+    try {
+      const aux = this.getAuxiliaryModel?.();
+      if (!aux) return null;
+
+      if (typeof aux.resolve === "function") {
+        const resolved = await aux.resolve(
+          () => Promise.resolve(this.safeDefaultSelection() ?? undefined),
+          signal,
+        );
+        const route = this.normalizeRoute(resolved?.route);
+        if (route) return route;
+      }
+
+      const explicit = this.safeExplicitAuxiliarySelection();
+      if (explicit) return explicit;
+
+      const rawModel = aux.config?.model;
+      const pref =
+        rawModel && typeof rawModel === "object" && "get" in rawModel && typeof rawModel.get === "function"
+          ? rawModel.get()
+          : rawModel;
+      const isAuto = pref === "automatic" || pref === undefined;
+      if (!isAuto) return null;
+
+      const candidates = Array.isArray(aux.config?.candidates) ? aux.config!.candidates : [];
+      if (candidates.length > 0 && typeof llm.isModelInCatalog === "function") {
+        for (const cand of candidates) {
+          const route = this.normalizeRoute(cand);
+          if (!route) continue;
+          try {
+            if (await llm.isModelInCatalog(route.provider, route.model)) {
+              return route;
+            }
+          } catch {
+            // Try next candidate
+          }
+        }
+      }
+
+      if (
+        typeof aux.previewAutomatic === "function" &&
+        typeof llm.listModels === "function"
+      ) {
+        const providerIds = new Set<string>();
+        for (const cand of candidates) {
+          const p = typeof cand?.provider === "string" ? cand.provider.trim() : "";
+          if (p) providerIds.add(p);
+        }
+        if (providerIds.size === 0 && typeof llm.listProviders === "function") {
+          for (const p of llm.listProviders()) {
+            if (p?.id) providerIds.add(p.id);
+          }
+        }
+        if (providerIds.size > 0) {
+          const catalog = new Map<string, readonly { id: string }[] | null>();
+          for (const pid of providerIds) {
+            try {
+              catalog.set(pid, await llm.listModels(pid));
+            } catch {
+              catalog.set(pid, null);
+            }
+          }
+          const preview = aux.previewAutomatic(catalog);
+          if (preview && preview !== "primary") {
+            const route = this.normalizeRoute(preview);
+            if (route) return route;
+          }
+        }
+      }
+    } catch {
+      // Fallback to agentDefaultModel below
+    }
+    return null;
+  }
+
   private safeDefaultSelection(): { provider: string; model: string } | null {
     try {
       const sel = this.getDefaultModel()?.currentSelection?.();
-      const provider = sel?.provider?.trim();
-      const model = sel?.model?.trim();
-      if (provider && model) return { provider, model };
+      return this.normalizeRoute(sel);
     } catch {
       // Ignore model service errors
     }
@@ -413,7 +541,11 @@ export class LlmSessionSummarizer {
 
   private async resolveModelRoute(
     llm: DshLlmServiceLike,
+    signal?: AbortSignal,
   ): Promise<{ provider: string; model: string } | null> {
+    const auxRoute = await this.resolveAuxiliaryRoute(llm, signal);
+    if (auxRoute) return auxRoute;
+
     const def = this.safeDefaultSelection();
     if (def) return def;
 

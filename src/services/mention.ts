@@ -6,13 +6,31 @@
 
 const MENTION_ID_RE = /dsh-session:([A-Za-z0-9_-]+)/g;
 
+/**
+ * 按 DSH 官方 `@deepseek-ai/dsh-session-reference/src/grammar.ts` 规范编码会话 ID：
+ * `base64url(JSON.stringify(sessionId))`（带 JSON 引号，确保宿主 `decodeSessionReferenceUri` 校验通过）
+ */
 export function encodeSessionIdBase64Url(sessionId: string): string {
-  return Buffer.from(sessionId, "utf8").toString("base64url");
+  return Buffer.from(JSON.stringify(sessionId), "utf8").toString("base64url");
 }
 
+/**
+ * 解码 `dsh-session:` URI 中的会话 ID：
+ * - 优先按官方规范做 `JSON.parse`（解析 `"session-..."`）
+ * - 向后兼容历史旧草稿中未带 JSON 引号的原始 base64url UTF-8 编码
+ */
 export function decodeSessionIdBase64Url(encoded: string): string {
   try {
-    return Buffer.from(encoded, "base64url").toString("utf8");
+    const raw = Buffer.from(encoded, "base64url").toString("utf8");
+    if (raw.startsWith('"') && raw.endsWith('"')) {
+      try {
+        const parsed: unknown = JSON.parse(raw);
+        if (typeof parsed === "string") return parsed;
+      } catch {
+        // Fallback to legacy raw UTF-8 decoding
+      }
+    }
+    return raw;
   } catch {
     return encoded;
   }

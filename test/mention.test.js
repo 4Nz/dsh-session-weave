@@ -1,12 +1,30 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
+  decodeSessionIdBase64Url,
   encodeSessionIdBase64Url,
+  extractExistingMentionIds,
   formatNativeSessionMention,
   planMentionInsertion,
 } from "../lib/services/mention.js";
 
 describe("Native @session mention quota & label escaping", () => {
+  it("encodes sessionId as canonical base64url(JSON.stringify(id)) and decodes both canonical and legacy unquoted URIs", () => {
+    const canonical = encodeSessionIdBase64Url("session-123");
+    assert.equal(canonical, Buffer.from(JSON.stringify("session-123"), "utf8").toString("base64url"));
+    assert.equal(decodeSessionIdBase64Url(canonical), "session-123");
+
+    // 向后兼容历史未带 JSON 引号的草稿格式
+    const legacy = Buffer.from("session-123", "utf8").toString("base64url");
+    assert.notEqual(legacy, canonical);
+    assert.equal(decodeSessionIdBase64Url(legacy), "session-123");
+
+    const ids = extractExistingMentionIds(
+      `新格式 @[新](dsh-session:${canonical}) 与旧格式 @[旧](dsh-session:${Buffer.from("legacy-456", "utf8").toString("base64url")})`,
+    );
+    assert.deepEqual([...ids].sort(), ["legacy-456", "session-123"]);
+  });
+
   it("escapes parentheses and brackets in session labels", () => {
     const out = formatNativeSessionMention("sess-1", "查看钉钉文档链接内容 (1) [草稿]");
     assert.equal(

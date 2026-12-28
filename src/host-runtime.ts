@@ -13,6 +13,7 @@ import {
 } from "./indexer/session-sync.js";
 import {
   LlmSessionSummarizer,
+  type DshAuxiliaryModelServiceLike,
   type DshDefaultModelServiceLike,
   type DshLlmServiceLike,
 } from "./services/llm-summarizer.js";
@@ -67,9 +68,138 @@ export interface DshCommandsServiceLike {
   }): (() => void) | void;
 }
 
+export interface DshSessionSearchHitLike {
+  sessionId?: string;
+  id?: string;
+  title?: string;
+  cwd?: string;
+  workspaceId?: string;
+  createdAt?: number;
+  updatedAt?: number;
+  match?: {
+    field?: string;
+    seq?: number | null;
+    time?: number;
+    snippet?: string;
+  };
+}
+
+export interface DshSessionSearchServiceLike {
+  capabilities?(): { enabled?: boolean; maxLimit?: number };
+  search?(
+    query: { query: string; limit?: number },
+    options?: { signal?: AbortSignal; preferContentExcerpt?: boolean },
+  ): Promise<{ items?: readonly DshSessionSearchHitLike[] }>;
+}
+
+/**
+ * 构建宿主原生全文搜索适配器：
+ * - DSH 0.4.0+ 优先调用 `ctx.get("sessionSearch").search({ query, limit })`（原生支持 CJK 子串检索）
+ * - 旧宿主回退调用 `ctx.sessionQuery.searchSessions({ query, limit })` 并兼容数组 / `{ hits }` 返回形态
+ */
+export function createNativeSearchProvider(deps: {
+  getSessionSearch?: () => DshSessionSearchServiceLike | undefined;
+  sessionQuery?: DshSessionQueryLike;
+}): NativeSearchProvider {
+  return {
+    async searchSessions(query, limit) {
+      const sessionSearch = deps.getSessionSearch?.();
+      if (sessionSearch && typeof sessionSearch.search === "function") {
+        const caps = sessionSearch.capabilities?.();
+        if (caps?.enabled !== false) {
+          const maxLimit =
+            typeof caps?.maxLimit === "number" && Number.isFinite(caps.maxLimit) && caps.maxLimit > 0
+              ? Math.floor(caps.maxLimit)
+              : limit;
+          const res = await sessionSearch.search(
+            { query, limit: Math.min(limit, maxLimit) },
+            { preferContentExcerpt: true },
+          );
+          const items = Array.isArray(res?.items) ? res.items : [];
+          return items
+            .map((item) => ({
+              sessionId: String(item.sessionId ?? item.id ?? ""),
+              workspaceId:
+                typeof item.workspaceId === "string"
+                  ? item.workspaceId
+                  : typeof item.cwd === "string"
+                    ? item.cwd
+                    : undefined,
+              title: typeof item.title === "string" ? item.title : undefined,
+              snippet: typeof item.match?.snippet === "string" ? item.match.snippet : undefined,
+              updatedAt:
+                typeof item.match?.time === "number"
+                  ? item.match.time
+                  : typeof item.updatedAt === "number"
+                    ? item.updatedAt
+                    : typeof item.createdAt === "number"
+                      ? item.createdAt
+                      : undefined,
+            }))
+            .filter((item) => item.sessionId.length > 0);
+        }
+      }
+
+      if (deps.sessionQuery?.searchSessions) {
+        const raw = await deps.sessionQuery.searchSessions({ query, limit });
+        const rows = Array.isArray(raw)
+          ? raw
+          : Array.isArray(raw?.hits)
+            ? raw.hits
+            : Array.isArray(raw?.items)
+              ? raw.items
+              : [];
+        return rows
+          .map((r) => {
+            const sessionObj =
+              r.session && typeof r.session === "object"
+                ? (r.session as Record<string, unknown>)
+                : undefined;
+            const matchObj =
+              r.match && typeof r.match === "object"
+                ? (r.match as Record<string, unknown>)
+                : undefined;
+            const ws =
+              typeof r.workspaceId === "string"
+                ? r.workspaceId
+                : typeof r.cwd === "string"
+                  ? r.cwd
+                  : typeof sessionObj?.cwd === "string"
+                    ? sessionObj.cwd
+                    : undefined;
+            const updatedAt =
+              typeof r.updatedAt === "number"
+                ? r.updatedAt
+                : typeof matchObj?.time === "number"
+                  ? matchObj.time
+                  : typeof sessionObj?.createdAt === "number"
+                    ? sessionObj.createdAt
+                    : undefined;
+            return {
+              sessionId: String(r.sessionId ?? r.id ?? sessionObj?.id ?? ""),
+              workspaceId: ws,
+              title: typeof r.title === "string" ? r.title : undefined,
+              snippet:
+                typeof r.snippet === "string"
+                  ? r.snippet
+                  : typeof matchObj?.snippet === "string"
+                    ? matchObj.snippet
+                    : undefined,
+              updatedAt,
+            };
+          })
+          .filter((item) => item.sessionId.length > 0);
+      }
+
+      return [];
+    },
+  };
+}
+
 export interface HostContextLike {
   connection: DshConnectionLike;
   sessionQuery?: DshSessionQueryLike;
+  sessionSearch?: DshSessionSearchServiceLike;
   workspaceRegistry?: DshWorkspaceRegistryLike;
   sessionGraphStoreProvider?: GraphStoreProvider;
   commands?: DshCommandsServiceLike;
@@ -172,20 +302,19 @@ export function createWeaveHostRuntime(
     workspaceRegistry: ctx.workspaceRegistry,
   });
 
-  const nativeSearch: NativeSearchProvider | undefined = ctx.sessionQuery?.searchSessions
-    ? {
-        async searchSessions(query, limit) {
-          const rows = await ctx.sessionQuery!.searchSessions!(query, { limit });
-          return rows.map((r) => ({
-            sessionId: String(r.sessionId ?? r.id ?? ""),
-            workspaceId: typeof r.workspaceId === "string" ? r.workspaceId : undefined,
-            title: typeof r.title === "string" ? r.title : undefined,
-            snippet: typeof r.snippet === "string" ? r.snippet : undefined,
-            updatedAt: typeof r.updatedAt === "number" ? r.updatedAt : undefined,
-          }));
-        },
-      }
-    : undefined;
+  const getSessionSearch = (): DshSessionSearchServiceLike | undefined =>
+    ctx.sessionSearch ??
+    (typeof ctx.get === "function"
+      ? (ctx.get("sessionSearch") as DshSessionSearchServiceLike | undefined)
+      : undefined);
+
+  const nativeSearch: NativeSearchProvider | undefined =
+    typeof ctx.get === "function" || ctx.sessionSearch || ctx.sessionQuery?.searchSessions
+      ? createNativeSearchProvider({
+          getSessionSearch,
+          sessionQuery: ctx.sessionQuery,
+        })
+      : undefined;
 
   const llmSummarizer = new LlmSessionSummarizer({
     store,
@@ -198,6 +327,10 @@ export function createWeaveHostRuntime(
     getDefaultModel: () =>
       typeof ctx.get === "function"
         ? (ctx.get("agentDefaultModel") as DshDefaultModelServiceLike | undefined)
+        : undefined,
+    getAuxiliaryModel: () =>
+      typeof ctx.get === "function"
+        ? (ctx.get("auxiliaryModel") as DshAuxiliaryModelServiceLike | undefined)
         : undefined,
     getRecentTurns: () => settingsStore.get().llmSummaryTurns,
   });
@@ -399,17 +532,57 @@ export function createWeaveHostRuntime(
     });
     if (typeof offSessionEvent === "function") eventDisposers.push(offSessionEvent);
 
-    for (const wsEv of ["workspace/session-archived", "workspace/session-unarchived"]) {
-      const offWs = ctx.on(wsEv, () => {
-        const archivedSet = new Set<string>(ctx.workspaceRegistry?.archivedSessionIds ?? []);
-        try {
-          store.syncArchivedSessions(archivedSet);
-        } catch {
-          // Ignore if store not ready yet
+    const syncArchivedFromHost = (excludeUnarchivingId?: string) => {
+      const archivedSet = new Set<string>(ctx.workspaceRegistry?.archivedSessionIds ?? []);
+      if (excludeUnarchivingId) archivedSet.delete(excludeUnarchivingId);
+      try {
+        store.syncArchivedSessions(archivedSet);
+      } catch {
+        // Ignore if store not ready yet
+      }
+    };
+
+    const offArchived = ctx.on("workspace/session-archived", () => {
+      syncArchivedFromHost();
+    });
+    if (typeof offArchived === "function") eventDisposers.push(offArchived);
+
+    // DSH 0.4.x 实际派发 `workspace/session-unarchiving`（在写回 archivedSessionIds 之前触发）；
+    // 同时保留 `workspace/session-unarchived` 作为旧版本防御性兼容
+    const offUnarchiving = ctx.on("workspace/session-unarchiving", (raw) => {
+      const req = raw as { sessionId?: string } | undefined;
+      const sid = typeof req?.sessionId === "string" ? req.sessionId.trim() : "";
+      syncArchivedFromHost(sid || undefined);
+    });
+    if (typeof offUnarchiving === "function") eventDisposers.push(offUnarchiving);
+
+    const offUnarchived = ctx.on("workspace/session-unarchived", () => {
+      syncArchivedFromHost();
+    });
+    if (typeof offUnarchived === "function") eventDisposers.push(offUnarchived);
+
+    // 永久删除会话时立即清理派生索引与待执行摘要任务，无需等待 5 分钟对账
+    const offDeleted = ctx.on("workspace/session-deleted", (raw) => {
+      const req = raw as { sessionIds?: readonly string[]; sessionId?: string } | undefined;
+      const deletedIds = Array.isArray(req?.sessionIds)
+        ? req.sessionIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+        : typeof req?.sessionId === "string" && req.sessionId.trim()
+          ? [req.sessionId.trim()]
+          : [];
+      try {
+        if (deletedIds.length > 0) {
+          store.markSessionsDeleted(deletedIds);
+          llmSummarizer.cancelPending(new Set(deletedIds));
         }
-      });
-      if (typeof offWs === "function") eventDisposers.push(offWs);
-    }
+        syncArchivedFromHost();
+      } catch {
+        // Ignore if store not ready yet
+      }
+      if (deletedIds.length === 0) {
+        void sessionIndexer.syncAllSessions().catch(() => undefined);
+      }
+    });
+    if (typeof offDeleted === "function") eventDisposers.push(offDeleted);
 
     // 分层按需引用注入：
     // - 默认注入 L1 精简「关系 + AI 摘要 + 涉及文件」，模型需要代码/日志细节时再调用 `read_weave_session`

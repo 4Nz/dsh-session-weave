@@ -14,6 +14,7 @@ import {
 import { hybridSearchSessions, type NativeSearchProvider } from "../indexer/search.js";
 import {
   isEphemeralWorkspacePath,
+  resolveRegisteredWorkspacePaths,
   type BackfillResult,
   type DshSessionIndexer,
   type DshSessionQueryLike,
@@ -527,22 +528,76 @@ export class WeaveService {
           }>;
 
           if (registered.length > 0) {
-            // 对齐 DSH 宿主实际注册的工作区表，过滤临时目录、后台测试与孤立空目录（兼容 Windows 反斜杠与盘符大小写）
+            // 对齐 DSH 宿主实际注册的工作区表（兼容 v2 reg.path 与 v3 defaultEnvironmentId + environments + sessionIds）
             const titleByNormKey = new Map<string, string>();
             const allowedNormKeys = new Set<string>();
+            const ownedSessionTitleBySid = new Map<string, string>();
+            const regSessionIds: string[] = [];
+
             for (const reg of registered) {
-              const p = reg.path?.trim();
+              const paths = resolveRegisteredWorkspacePaths(reg, this.workspaceRegistry);
               const id = reg.id?.trim();
-              const title = reg.title?.trim() || (p ? shortName(p) : id || "");
-              if (p) {
-                const np = normalizeWorkspacePath(p);
+              const title = reg.title?.trim() || (paths[0] ? shortName(paths[0]) : id || "");
+              for (const dirPath of paths) {
+                const np = normalizeWorkspacePath(dirPath);
+                if (!np) continue;
                 allowedNormKeys.add(np);
-                if (title) titleByNormKey.set(np, title);
+                if (title && !titleByNormKey.has(np)) titleByNormKey.set(np, title);
               }
               if (id) {
                 const nid = normalizeWorkspacePath(id);
                 allowedNormKeys.add(nid);
-                if (title) titleByNormKey.set(nid, title);
+                if (title && !titleByNormKey.has(nid)) titleByNormKey.set(nid, title);
+              }
+              if (Array.isArray(reg.sessionIds) && reg.sessionIds.length > 0) {
+                for (const rawSid of reg.sessionIds) {
+                  const sid = typeof rawSid === "string" ? rawSid.trim() : "";
+                  if (!sid || ownedSessionTitleBySid.has(sid)) continue;
+                  ownedSessionTitleBySid.set(sid, title);
+                  regSessionIds.push(sid);
+                }
+              }
+            }
+
+            // v3 工作区成员归属不再受单目录限制：将已记账会话所在的非临时 workspace_id 一并纳入白名单
+            if (regSessionIds.length > 0) {
+              const ownedMetas = this.store.getSessionMetaBatch(regSessionIds);
+              for (const [sid, meta] of Object.entries(ownedMetas)) {
+                const ws = meta?.workspaceId?.trim();
+                if (!ws || isEphemeralWorkspacePath(ws)) continue;
+                const normWs = normalizeWorkspacePath(ws);
+                if (!normWs) continue;
+                allowedNormKeys.add(normWs);
+                const regTitle = ownedSessionTitleBySid.get(sid);
+                if (regTitle && !titleByNormKey.has(normWs)) {
+                  titleByNormKey.set(normWs, regTitle);
+                }
+              }
+            } else if (typeof this.workspaceRegistry?.resolveBySession === "function") {
+              // 若未暴露 sessionIds 列表但提供 resolveBySession，则抽样查验未命中的本地工作区归属
+              const knownSessionIds = this.store.getAllSessionIds();
+              if (knownSessionIds.length > 0) {
+                const metas = this.store.getSessionMetaBatch(knownSessionIds);
+                for (const [sid, meta] of Object.entries(metas)) {
+                  const ws = meta?.workspaceId?.trim();
+                  if (!ws || isEphemeralWorkspacePath(ws)) continue;
+                  const normWs = normalizeWorkspacePath(ws);
+                  if (!normWs || allowedNormKeys.has(normWs)) continue;
+                  try {
+                    const owner = this.workspaceRegistry.resolveBySession(sid);
+                    if (owner) {
+                      const ownerPaths = resolveRegisteredWorkspacePaths(owner, this.workspaceRegistry);
+                      const ownerTitle =
+                        owner.title?.trim() || (ownerPaths[0] ? shortName(ownerPaths[0]) : owner.id?.trim() || "");
+                      allowedNormKeys.add(normWs);
+                      if (ownerTitle && !titleByNormKey.has(normWs)) {
+                        titleByNormKey.set(normWs, ownerTitle);
+                      }
+                    }
+                  } catch {
+                    // Ignore lookup failure
+                  }
+                }
               }
             }
             const byNormWsId = new Map(
