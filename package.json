@@ -38,7 +38,7 @@
   "type": "module",
   "engines": {
     "node": ">=24.0.0",
-    "dsh": ">=0.3.0-rc.1 <0.5.0"
+    "dsh": ">=0.3.0-rc.1 <0.5.0-0"
   },
   "scripts": {
     "build": "node scripts/build.mjs",
@@ -75,6 +75,7 @@
       "inject": [
         "@deepseek-ai/dsh-client-locale",
         "@deepseek-ai/dsh-client-commands",
+        "@deepseek-ai/dsh-client-shortcuts",
         "@deepseek-ai/dsh-client-ui-commands",
         "@deepseek-ai/dsh-client-ui-slots",
         "@deepseek-ai/dsh-client-ui-sidebar",

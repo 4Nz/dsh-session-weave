@@ -50,8 +50,8 @@ export interface DshSessionQueryLike {
     queryOrRequest: string | { query: string; limit?: number },
     opts?: { limit?: number },
   ): Promise<
-    | Array<Record<string, unknown>>
-    | { hits?: Array<Record<string, unknown>>; items?: Array<Record<string, unknown>> }
+    | { items?: ReadonlyArray<Record<string, unknown>>; hits?: ReadonlyArray<Record<string, unknown>> }
+    | ReadonlyArray<Record<string, unknown>>
   >;
 }
 

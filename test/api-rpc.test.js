@@ -1105,7 +1105,7 @@ describe("Host /api/session-weave/* routes, client bundle loader, settings opt-o
     await store.close();
   });
 
-  it("prefers ctx.sessionSearch over sessionQuery.searchSessions, unpacks legacy { hits }, and handles workspace/session-unarchiving & session-deleted events", async () => {
+  it("prefers ctx.sessionSearch over sessionQuery.searchSessions, falls back on disabled or throw with real SessionSearchPage<SessionSearchHit>, and handles workspace/session-unarchiving & session-deleted events", async () => {
     // 1. ctx.sessionSearch priority
     let sessionSearchArgs = null;
     let queryFallbackCalls = 0;
@@ -1130,7 +1130,7 @@ describe("Host /api/session-weave/* routes, client bundle loader, settings opt-o
       sessionQuery: {
         async searchSessions() {
           queryFallbackCalls++;
-          return { hits: [] };
+          return { items: [] };
         },
       },
     });
@@ -1149,7 +1149,9 @@ describe("Host /api/session-weave/* routes, client bundle loader, settings opt-o
       },
     ]);
 
-    // 2. Fallback to sessionQuery.searchSessions({ query, limit }) with { hits } page shape
+    // 2. Fallback to sessionQuery.searchSessions({ query, limit }) when capabilities().enabled === false,
+    //    unpacking the real @deepseek-ai/dsh-session-query SessionSearchPage<SessionSearchHit> contract:
+    //    { items: [{ header: { id, cwd, createdAt }, live, persisted, bestMatch: { sessionId, seq, type, time, surface, snippet } }] }
     let receivedRequest = null;
     const providerFallback = createNativeSearchProvider({
       getSessionSearch: () => ({ capabilities: () => ({ enabled: false }) }),
@@ -1157,26 +1159,137 @@ describe("Host /api/session-weave/* routes, client bundle loader, settings opt-o
         async searchSessions(request) {
           receivedRequest = request;
           return {
-            hits: [
+            items: [
               {
-                session: { id: "s-old-1", cwd: "/repo/legacy", createdAt: 1200 },
-                title: "旧宿主命中",
-                snippet: "旧索引片段",
+                header: { id: "s-query-1", cwd: "/repo/real-query", createdAt: 1200 },
+                live: true,
+                persisted: true,
+                bestMatch: {
+                  sessionId: "s-query-1",
+                  seq: 7,
+                  type: "assistant/message",
+                  time: 2600,
+                  surface: "current",
+                  snippet: "真实 SessionSearchHit 命中片段",
+                },
+              },
+              {
+                header: { id: "s-query-2", cwd: "/repo/real-query-2", createdAt: 1500 },
+                live: false,
+                persisted: true,
+                bestMatch: {
+                  sessionId: "s-query-2",
+                  seq: 3,
+                  type: "user/message",
+                  surface: "current",
+                  snippet: "无 time 字段回退 header.createdAt",
+                },
               },
             ],
           };
         },
       },
     });
-    const legacyHits = await providerFallback.searchSessions("legacy", 5);
-    assert.deepEqual(receivedRequest, { query: "legacy", limit: 5 });
+    const queryHits = await providerFallback.searchSessions("真实契约", 5);
+    assert.deepEqual(receivedRequest, { query: "真实契约", limit: 5 });
+    assert.deepEqual(queryHits, [
+      {
+        sessionId: "s-query-1",
+        workspaceId: "/repo/real-query",
+        title: undefined,
+        snippet: "真实 SessionSearchHit 命中片段",
+        updatedAt: 2600,
+      },
+      {
+        sessionId: "s-query-2",
+        workspaceId: "/repo/real-query-2",
+        title: undefined,
+        snippet: "无 time 字段回退 header.createdAt",
+        updatedAt: 1500,
+      },
+    ]);
+
+    // 2b. Fallback to sessionQuery.searchSessions when sessionSearch.search() throws
+    let fallbackAfterThrowCalls = 0;
+    const providerThrowFallback = createNativeSearchProvider({
+      getSessionSearch: () => ({
+        capabilities: () => ({ enabled: true, maxLimit: 20 }),
+        async search() {
+          throw new Error("SESSION_SEARCH_INDEX_FAILED");
+        },
+      }),
+      sessionQuery: {
+        async searchSessions(request) {
+          fallbackAfterThrowCalls++;
+          return {
+            items: [
+              {
+                header: { id: "s-recover-1", cwd: "/repo/recovered", createdAt: 1800 },
+                live: true,
+                persisted: true,
+                bestMatch: {
+                  sessionId: "s-recover-1",
+                  seq: 2,
+                  type: "user/message",
+                  time: 3100,
+                  surface: "current",
+                  snippet: `回退命中:${request.query}`,
+                },
+              },
+            ],
+          };
+        },
+      },
+    });
+    const recoveredHits = await providerThrowFallback.searchSessions("故障恢复", 8);
+    assert.equal(fallbackAfterThrowCalls, 1);
+    assert.deepEqual(recoveredHits, [
+      {
+        sessionId: "s-recover-1",
+        workspaceId: "/repo/recovered",
+        title: undefined,
+        snippet: "回退命中:故障恢复",
+        updatedAt: 3100,
+      },
+    ]);
+
+    // 2c. When sessionSearch.search() throws and sessionQuery.searchSessions is absent, rethrow so caller marks nativeDegraded
+    const providerNoFallback = createNativeSearchProvider({
+      getSessionSearch: () => ({
+        capabilities: () => ({ enabled: true, maxLimit: 20 }),
+        async search() {
+          throw new Error("SESSION_SEARCH_SOURCE_UNAVAILABLE");
+        },
+      }),
+    });
+    await assert.rejects(
+      () => providerNoFallback.searchSessions("无回退", 5),
+      /SESSION_SEARCH_SOURCE_UNAVAILABLE/,
+    );
+
+    // 2d. Also retain compatibility with legacy { hits } page shape
+    const providerLegacyHits = createNativeSearchProvider({
+      sessionQuery: {
+        async searchSessions() {
+          return {
+            hits: [
+              {
+                header: { id: "s-legacy-hit", cwd: "/repo/legacy-hits", createdAt: 1100 },
+                bestMatch: { snippet: "legacy hits 兼容", time: 1900 },
+              },
+            ],
+          };
+        },
+      },
+    });
+    const legacyHits = await providerLegacyHits.searchSessions("legacy", 5);
     assert.deepEqual(legacyHits, [
       {
-        sessionId: "s-old-1",
-        workspaceId: "/repo/legacy",
-        title: "旧宿主命中",
-        snippet: "旧索引片段",
-        updatedAt: 1200,
+        sessionId: "s-legacy-hit",
+        workspaceId: "/repo/legacy-hits",
+        title: undefined,
+        snippet: "legacy hits 兼容",
+        updatedAt: 1900,
       },
     ]);
 
@@ -1253,7 +1366,7 @@ describe("Host /api/session-weave/* routes, client bundle loader, settings opt-o
     }
   });
 
-  it("prefers ctx.get('auxiliaryModel') over agentDefaultModel in LlmSessionSummarizer and falls back cleanly", async () => {
+  it("integrates real @deepseek-ai/dsh-auxiliary-model public contract (bindSlot, previewAutomatic, configure/requestedEffort, automatic getStatus) and prevents deleted-session cache race", async () => {
     const store = new SqliteGraphStore(":memory:");
     await store.init();
     const service = new WeaveService({ store });
@@ -1265,19 +1378,45 @@ describe("Host /api/session-weave/* routes, client bundle loader, settings opt-o
       updatedAt: 6000,
     });
 
-    const requestedModels = [];
+    const preparedCalls = [];
+    const modelCatalog = {
+      "deepseek-account": [{ id: "deepseek-flash" }, { id: "deepseek-v4-pro" }],
+      "office-dsh": [{ id: "deepseek-flash" }],
+    };
+    const modelEfforts = {
+      "deepseek-account/deepseek-flash": [{ id: "off" }, { id: "low" }, { id: "high" }],
+      "office-dsh/deepseek-flash": [{ id: "off" }, { id: "low" }, { id: "medium" }],
+      "deepseek-account/deepseek-v4-pro": [{ id: "low" }, { id: "high" }],
+    };
     const llmStub = {
-      async isModelInCatalog(provider, model) {
-        return provider === "deepseek-account" && model === "deepseek-flash";
+      listProviders: () => Object.keys(modelCatalog).map((id) => ({ id })),
+      async listModels(provider) {
+        return modelCatalog[provider] ?? [];
       },
-      async prepareCall(cfg) {
-        requestedModels.push(`${cfg.provider}/${cfg.model}`);
+      async isModelInCatalog(provider, model) {
+        return Boolean((modelCatalog[provider] ?? []).some((m) => m.id === model));
+      },
+      async prepareCall(cfg, _signal, configure) {
+        const key = `${cfg.provider}/${cfg.model}`;
+        const modelInfo = {
+          provider: cfg.provider,
+          id: cfg.model,
+          reasoning: { efforts: modelEfforts[key] ?? [] },
+        };
+        const { provider, model, ...controls } = cfg;
+        const nextControls = typeof configure === "function" ? configure(controls, modelInfo) : controls;
+        const resolvedConfig = { ...nextControls, provider, model };
+        preparedCalls.push({
+          model: key,
+          hadConfigure: typeof configure === "function",
+          reasoningEffort: resolvedConfig.reasoningEffort,
+        });
         return {
-          config: cfg,
+          config: resolvedConfig,
           async *stream() {
             yield {
               type: "text-delta",
-              text: JSON.stringify({ summary: "辅助模型概括完成", decision: "已验证路由" }),
+              text: JSON.stringify({ summary: "辅助模型概括完成", decision: "已验证真实契约" }),
             };
           },
         };
@@ -1298,45 +1437,230 @@ describe("Host /api/session-weave/* routes, client bundle loader, settings opt-o
       },
     };
 
-    // Case A: automatic mode with candidates resolves deepseek-flash via isModelInCatalog
-    const summarizerAuto = new LlmSessionSummarizer({
+    // Realistic mock matching @deepseek-ai/dsh-auxiliary-model public surface ONLY
+    // (uses private JS fields #model / #candidates so any accidental access to aux.config fails)
+    class MockAuxiliaryModel {
+      #model;
+      #candidates;
+      #tasks = new Map();
+      #preferences = new Map();
+
+      constructor(model, candidates) {
+        this.#model = model;
+        this.#candidates = candidates;
+      }
+
+      list() {
+        return [...this.#tasks.values()];
+      }
+
+      previewAutomatic(catalog) {
+        for (const { provider, model } of this.#candidates) {
+          const listing = catalog.get(provider);
+          if (listing === null) return null;
+          if (listing?.some((item) => item.id === model)) return { provider, model };
+        }
+        return "primary";
+      }
+
+      registerPreference(task, read) {
+        this.#preferences.set(task, read);
+        return () => {
+          this.#preferences.delete(task);
+        };
+      }
+
+      static bindSlot(ctx, task) {
+        const descriptor = { ...task, settingsNs: `auxiliary-model-${task.id}` };
+        const service = ctx.get("auxiliaryModel");
+        service.#tasks.set(task.id, descriptor);
+        return {
+          async resolve(primary) {
+            const override = service.#preferences.get(task.id)?.();
+            const source = override?.model ?? task.defaultModel;
+            const selection = source === "auxiliary" ? service.#model : source;
+            const effort = override?.reasoningEffort;
+            let target;
+            if (selection && typeof selection === "object") {
+              target = selection;
+            } else if (selection === "automatic") {
+              for (const cand of service.#candidates) {
+                if (await llmStub.isModelInCatalog(cand.provider, cand.model)) {
+                  target = cand;
+                  break;
+                }
+              }
+            }
+            if (!target) {
+              target = typeof primary === "function" ? await primary() : primary;
+            }
+            return {
+              route: { provider: target.provider, model: target.model },
+              ...(effort === undefined ? {} : { requestedEffort: effort }),
+              configure(controls, info) {
+                const levels = info.reasoning?.efforts;
+                if (effort !== undefined) {
+                  const supported = levels?.find((item) => item.id === effort);
+                  if (supported) return { ...controls, reasoningEffort: supported.id };
+                }
+                const lowest = task.defaultEffort === "lowest" ? levels?.[0] : undefined;
+                return lowest ? { ...controls, reasoningEffort: lowest.id } : controls;
+              },
+            };
+          },
+        };
+      }
+    }
+
+    // Case A: End-to-end host-runtime with real bindSlot contract in automatic mode
+    const dir = mkdtempSync(join(tmpdir(), "sw-aux-slot-"));
+    try {
+      const listeners = new Map();
+      const auxInstance = new MockAuxiliaryModel("automatic", [
+        { provider: "missing-provider", model: "missing-model" },
+        { provider: "deepseek-account", model: "deepseek-flash" },
+      ]);
+      const hostCtx = {
+        connection: { fetch: { register: () => () => {} } },
+        sessionQuery: {
+          async listSessions() {
+            return [{ header: { id: "s-aux-rt", cwd: "/repo/app" }, updatedAt: 6100 }];
+          },
+          async readTitleSnapshots() {
+            return [{ sessionId: "s-aux-rt", status: "fulfilled", value: { title: { title: "真实槽位测试" } } }];
+          },
+          readSession: sessionQueryStub.readSession,
+        },
+        get(name) {
+          if (name === "llm") return llmStub;
+          if (name === "agentDefaultModel") return defaultModelStub;
+          if (name === "auxiliaryModel") return auxInstance;
+          return undefined;
+        },
+        inject(services, cb) {
+          if (services.includes("auxiliaryModel")) {
+            cb(hostCtx);
+          }
+          return () => {};
+        },
+        on(event, fn) {
+          const arr = listeners.get(event) ?? [];
+          arr.push(fn);
+          listeners.set(event, arr);
+          return () => {};
+        },
+      };
+
+      const runtime = createWeaveHostRuntime(hostCtx, {
+        dbPath: join(dir, "graph.db"),
+        settingsPath: join(dir, "settings.json"),
+        enableConchSync: false,
+      });
+      await runtime.ready;
+
+      // Verify slot was declared via AuxiliaryModel.bindSlot with defaultEffort: 'lowest'
+      const declaredSlots = auxInstance.list();
+      assert.equal(declaredSlots.length, 1);
+      assert.equal(declaredSlots[0].id, "session-weave-summary");
+      assert.equal(declaredSlots[0].defaultModel, "auxiliary");
+      assert.equal(declaredSlots[0].defaultEffort, "lowest");
+
+      // Automatic mode: health (getStatusAsync) must show actual selected auxiliary model, NOT agentDefaultModel
+      const healthAuto = await runtime.call("health", {});
+      assert.equal(healthAuto.ok, true);
+      assert.equal(healthAuto.value.llm.model, "deepseek-account/deepseek-flash");
+
+      // Summarize via runtime applies lowest reasoning effort ("off") via prepareCall(..., configure)
+      const sumAuto = await runtime.call("curate", {
+        op: "summarize_session",
+        sessionId: "s-aux-rt",
+        force: true,
+      });
+      assert.equal(sumAuto.ok, true);
+      assert.equal(sumAuto.value.model, "deepseek-account/deepseek-flash");
+      assert.deepEqual(preparedCalls.at(-1), {
+        model: "deepseek-account/deepseek-flash",
+        hadConfigure: true,
+        reasoningEffort: "off",
+      });
+
+      // Case B: registerPreference overrides model & requestedEffort, auxiliary-model/changed invalidates status cache
+      const disposePref = auxInstance.registerPreference("session-weave-summary", () => ({
+        model: { provider: "office-dsh", model: "deepseek-flash" },
+        reasoningEffort: "low",
+      }));
+      for (const fn of listeners.get("auxiliary-model/changed") ?? []) fn();
+
+      const healthOverride = await runtime.call("health", {});
+      assert.equal(healthOverride.value.llm.model, "office-dsh/deepseek-flash");
+
+      const sumOverride = await runtime.call("curate", {
+        op: "summarize_session",
+        sessionId: "s-aux-rt",
+        force: true,
+      });
+      assert.equal(sumOverride.ok, true);
+      assert.equal(sumOverride.value.model, "office-dsh/deepseek-flash");
+      assert.deepEqual(preparedCalls.at(-1), {
+        model: "office-dsh/deepseek-flash",
+        hadConfigure: true,
+        reasoningEffort: "low",
+      });
+      disposePref();
+
+      await runtime.dispose();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+
+    // Case C: Public previewAutomatic(catalog) fallback when no bindSlot is bound (no private config access)
+    const auxPublicOnly = new MockAuxiliaryModel("automatic", [
+      { provider: "missing-provider", model: "missing-model" },
+      { provider: "deepseek-account", model: "deepseek-flash" },
+    ]);
+    const summarizerPreview = new LlmSessionSummarizer({
       store,
       sessionQuery: sessionQueryStub,
       getLlm: () => llmStub,
       getDefaultModel: () => defaultModelStub,
-      getAuxiliaryModel: () => ({
-        config: {
-          model: { get: () => "automatic" },
-          candidates: [
-            { provider: "missing-provider", model: "missing-model" },
-            { provider: "deepseek-account", model: "deepseek-flash" },
-          ],
-        },
-      }),
+      getAuxiliaryModel: () => auxPublicOnly,
     });
-    const resAuto = await summarizerAuto.summarizeSession("s-aux-1", { force: true });
-    assert.equal(resAuto.ok, true);
-    assert.equal(resAuto.model, "deepseek-account/deepseek-flash");
+    const statusPreview = await summarizerPreview.getStatusAsync();
+    assert.equal(statusPreview.model, "deepseek-account/deepseek-flash");
+    assert.equal(summarizerPreview.getStatus().model, "deepseek-account/deepseek-flash");
+    const resPreview = await summarizerPreview.summarizeSession("s-aux-1", { force: true });
+    assert.equal(resPreview.ok, true);
+    assert.equal(resPreview.model, "deepseek-account/deepseek-flash");
+    assert.deepEqual(preparedCalls.at(-1), {
+      model: "deepseek-account/deepseek-flash",
+      hadConfigure: true,
+      reasoningEffort: "off",
+    });
 
-    // Case B: explicit auxiliaryModel selection overrides agentDefaultModel and reflects in getStatus()
-    const summarizerExplicit = new LlmSessionSummarizer({
+    // Case D: AuxiliarySlot returning requestedEffort without configure still applies requestedEffort
+    const summarizerReqEffort = new LlmSessionSummarizer({
       store,
       sessionQuery: sessionQueryStub,
       getLlm: () => llmStub,
       getDefaultModel: () => defaultModelStub,
-      getAuxiliaryModel: () => ({
-        config: {
-          model: { get: () => ({ provider: "office-dsh", model: "deepseek-flash" }) },
-          candidates: [],
+      getAuxiliarySlot: () => ({
+        async resolve() {
+          return {
+            route: { provider: "office-dsh", model: "deepseek-flash" },
+            requestedEffort: "medium",
+          };
         },
       }),
     });
-    assert.equal(summarizerExplicit.getStatus().model, "office-dsh/deepseek-flash");
-    const resExplicit = await summarizerExplicit.summarizeSession("s-aux-1", { force: true });
-    assert.equal(resExplicit.ok, true);
-    assert.equal(resExplicit.model, "office-dsh/deepseek-flash");
+    const resReqEffort = await summarizerReqEffort.summarizeSession("s-aux-1", { force: true });
+    assert.equal(resReqEffort.ok, true);
+    assert.deepEqual(preparedCalls.at(-1), {
+      model: "office-dsh/deepseek-flash",
+      hadConfigure: true,
+      reasoningEffort: "medium",
+    });
 
-    // Case C: absent auxiliaryModel falls back to agentDefaultModel
+    // Case E: Absent auxiliaryModel falls back cleanly to agentDefaultModel (DSH 0.3.x compat)
     const summarizerFallback = new LlmSessionSummarizer({
       store,
       sessionQuery: sessionQueryStub,
@@ -1344,25 +1668,77 @@ describe("Host /api/session-weave/* routes, client bundle loader, settings opt-o
       getDefaultModel: () => defaultModelStub,
       getAuxiliaryModel: () => undefined,
     });
+    assert.equal(summarizerFallback.getStatus().model, "deepseek-account/deepseek-v4-pro");
     const resFallback = await summarizerFallback.summarizeSession("s-aux-1", { force: true });
     assert.equal(resFallback.ok, true);
     assert.equal(resFallback.model, "deepseek-account/deepseek-v4-pro");
+    assert.deepEqual(preparedCalls.at(-1), {
+      model: "deepseek-account/deepseek-v4-pro",
+      hadConfigure: false,
+      reasoningEffort: undefined,
+    });
 
-    assert.deepEqual(requestedModels, [
-      "deepseek-account/deepseek-flash",
-      "office-dsh/deepseek-flash",
-      "deepseek-account/deepseek-v4-pro",
-    ]);
+    // Case F: Race condition fix — deleting a session while doSummarizeSession is streaming must NOT write dirty cache
+    await service.indexSessionRuleBased({
+      sessionId: "s-race-del",
+      workspaceId: "ws-main",
+      title: "将被删除的竞态会话",
+      texts: ["测试删除竞态"],
+      updatedAt: 6200,
+    });
+    let releaseStream;
+    let streamStarted;
+    const streamStartedReady = new Promise((resolve) => {
+      streamStarted = resolve;
+    });
+    const streamGate = new Promise((resolve) => {
+      releaseStream = resolve;
+    });
+    const summarizerRace = new LlmSessionSummarizer({
+      store,
+      sessionQuery: sessionQueryStub,
+      getLlm: () => ({
+        async prepareCall(cfg) {
+          return {
+            config: cfg,
+            async *stream() {
+              streamStarted();
+              await streamGate;
+              yield {
+                type: "text-delta",
+                text: JSON.stringify({ summary: "不应写入的脏摘要", decision: "脏结论" }),
+              };
+            },
+          };
+        },
+      }),
+      getDefaultModel: () => defaultModelStub,
+    });
+
+    const racePromise = summarizerRace.summarizeSession("s-race-del", { force: true });
+    await streamStartedReady;
+    // Simulate workspace/session-deleted occurring mid-stream
+    store.markSessionsDeleted(["s-race-del"]);
+    releaseStream();
+    const raceOutcome = await racePromise;
+    assert.equal(raceOutcome.ok, false);
+    assert.equal(
+      store.getLlmSummaryCache(["s-race-del"])["s-race-del"],
+      undefined,
+      "Deleted session must not have dirty LLM summary cache written back after stream finishes",
+    );
 
     // Verify package.json 0.4.x manifest metadata
     const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
-    assert.equal(pkg.engines.dsh, ">=0.3.0-rc.1 <0.5.0");
+    assert.equal(pkg.engines.dsh, ">=0.3.0-rc.1 <0.5.0-0");
     assert.equal(pkg.dsh.manifestVersion, 1);
     assert.ok(pkg.dsh.client.inject.includes("@deepseek-ai/dsh-client-commands"));
+    assert.ok(pkg.dsh.client.inject.includes("@deepseek-ai/dsh-client-shortcuts"));
 
-    summarizerAuto.dispose();
-    summarizerExplicit.dispose();
+    summarizerPreview.dispose();
+    summarizerReqEffort.dispose();
     summarizerFallback.dispose();
+    summarizerRace.dispose();
     await store.close();
   });
 });

@@ -346,6 +346,14 @@ export class WeaveService {
           const stats = this.store.getStats();
           const conchState = this.store.getSyncState("conch_sqlite");
           const sessionSyncState = this.store.getSyncState("dsh_sessions");
+          const llmStatus = this.llmSummarizer
+            ? await this.llmSummarizer.getStatusAsync()
+            : {
+                available: false,
+                cachedSummaries: this.store.countLlmSummaries(),
+                eligibleSessions: this.store.countEligibleSessionsForLlmSummary(),
+                pendingIdleCount: 0,
+              };
           return {
             ok: true,
             value: {
@@ -354,12 +362,7 @@ export class WeaveService {
               backend: this.backendMeta,
               conch: conchState,
               sessionsSync: sessionSyncState,
-              llm: this.llmSummarizer?.getStatus() ?? {
-                available: false,
-                cachedSummaries: this.store.countLlmSummaries(),
-                eligibleSessions: this.store.countEligibleSessionsForLlmSummary(),
-                pendingIdleCount: 0,
-              },
+              llm: llmStatus,
               defaultMaxReferences: this.getEffectiveMaxReferences(),
               defaultMaxHops: this.settingsStore.get().defaultMaxHops,
             },
