@@ -682,6 +682,40 @@ export class SqliteGraphStore implements GraphStore {
     });
   }
 
+  markSessionsDeleted(sessionIds: Iterable<string>): number {
+    const targets = new Set<string>();
+    for (const raw of sessionIds) {
+      const sid = typeof raw === "string" ? raw.trim() : "";
+      if (sid) targets.add(sid);
+    }
+    if (targets.size === 0) return 0;
+
+    let marked = 0;
+    this.withTx((db) => {
+      const checkRow = db.prepare("SELECT deleted FROM graph_sessions WHERE session_id = ?");
+      const updDel = db.prepare("UPDATE graph_sessions SET deleted = 1 WHERE session_id = ?");
+      const delSum = db.prepare("DELETE FROM session_summaries WHERE session_id = ?");
+      const delFts = db.prepare("DELETE FROM fts_summary_trigram WHERE session_id = ?");
+      const delLlm = db.prepare("DELETE FROM llm_summary_cache WHERE session_id = ?");
+      const delEdges = db.prepare(
+        "DELETE FROM edges WHERE (src_type = 'session' AND src_id = ?) OR (dst_type = 'session' AND dst_id = ?)",
+      );
+      for (const sid of targets) {
+        const existing = checkRow.get(sid) as { deleted: number } | undefined;
+        if (existing && existing.deleted === 0) {
+          marked++;
+        }
+        updDel.run(sid);
+        delSum.run(sid);
+        delFts.run(sid);
+        delLlm.run(sid);
+        delEdges.run(sid, sid);
+      }
+      if (marked > 0) this.recomputeEntityWsStatsInTx(db);
+    });
+    return marked;
+  }
+
   markMissingSessionsDeleted(liveSessionIds: Set<string>): number {
     let marked = 0;
     this.withTx((db) => {

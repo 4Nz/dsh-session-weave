@@ -13,6 +13,9 @@ import {
 } from "./indexer/session-sync.js";
 import {
   LlmSessionSummarizer,
+  type DshAuxiliaryModelConstructorLike,
+  type DshAuxiliaryModelServiceLike,
+  type DshAuxiliarySlotLike,
   type DshDefaultModelServiceLike,
   type DshLlmServiceLike,
 } from "./services/llm-summarizer.js";
@@ -67,9 +70,168 @@ export interface DshCommandsServiceLike {
   }): (() => void) | void;
 }
 
+export interface DshSessionSearchHitLike {
+  sessionId?: string;
+  id?: string;
+  title?: string;
+  cwd?: string;
+  workspaceId?: string;
+  createdAt?: number;
+  updatedAt?: number;
+  match?: {
+    field?: string;
+    seq?: number | null;
+    time?: number;
+    snippet?: string;
+  };
+}
+
+export interface DshSessionSearchServiceLike {
+  capabilities?(): { enabled?: boolean; maxLimit?: number };
+  search?(
+    query: { query: string; limit?: number },
+    options?: { signal?: AbortSignal; preferContentExcerpt?: boolean },
+  ): Promise<{ items?: readonly DshSessionSearchHitLike[] }>;
+}
+
+/**
+ * 构建宿主原生全文搜索适配器：
+ * - DSH 0.4.0+ 优先调用 `ctx.get("sessionSearch").search({ query, limit })`（原生支持 CJK 子串检索）
+ * - 当 `sessionSearch` 不可用、`capabilities().enabled === false` 或 `search()` 抛错时，回退调用
+ *   `ctx.sessionQuery.searchSessions({ query, limit })`
+ * - 按 `@deepseek-ai/dsh-session-query` 真实契约提取 `SessionSearchPage<SessionSearchHit>`
+ *   （`{ items: [{ header: { id, cwd, createdAt }, bestMatch: { sessionId, time, snippet } }] }`），
+ *   同时兼容数组 / `{ hits }` 及旧字段形态
+ */
+export function createNativeSearchProvider(deps: {
+  getSessionSearch?: () => DshSessionSearchServiceLike | undefined;
+  sessionQuery?: DshSessionQueryLike;
+}): NativeSearchProvider {
+  return {
+    async searchSessions(query, limit) {
+      let sessionSearchError: unknown;
+      const sessionSearch = deps.getSessionSearch?.();
+      if (sessionSearch && typeof sessionSearch.search === "function") {
+        try {
+          const caps = sessionSearch.capabilities?.();
+          if (caps?.enabled !== false) {
+            const maxLimit =
+              typeof caps?.maxLimit === "number" && Number.isFinite(caps.maxLimit) && caps.maxLimit > 0
+                ? Math.floor(caps.maxLimit)
+                : limit;
+            const res = await sessionSearch.search(
+              { query, limit: Math.min(limit, maxLimit) },
+              { preferContentExcerpt: true },
+            );
+            const items = Array.isArray(res?.items) ? res.items : [];
+            return items
+              .map((item) => ({
+                sessionId: String(item.sessionId ?? item.id ?? ""),
+                workspaceId:
+                  typeof item.workspaceId === "string"
+                    ? item.workspaceId
+                    : typeof item.cwd === "string"
+                      ? item.cwd
+                      : undefined,
+                title: typeof item.title === "string" ? item.title : undefined,
+                snippet: typeof item.match?.snippet === "string" ? item.match.snippet : undefined,
+                updatedAt:
+                  typeof item.match?.time === "number"
+                    ? item.match.time
+                    : typeof item.updatedAt === "number"
+                      ? item.updatedAt
+                      : typeof item.createdAt === "number"
+                        ? item.createdAt
+                        : undefined,
+              }))
+              .filter((item) => item.sessionId.length > 0);
+          }
+        } catch (err) {
+          sessionSearchError = err;
+        }
+      }
+
+      if (deps.sessionQuery?.searchSessions) {
+        const raw = await deps.sessionQuery.searchSessions({ query, limit });
+        const rows: ReadonlyArray<Record<string, unknown>> = Array.isArray(raw)
+          ? raw
+          : raw && typeof raw === "object" && "items" in raw && Array.isArray(raw.items)
+            ? raw.items
+            : raw && typeof raw === "object" && "hits" in raw && Array.isArray(raw.hits)
+              ? raw.hits
+              : [];
+        return rows
+          .map((r) => {
+            const headerObj =
+              r.header && typeof r.header === "object"
+                ? (r.header as Record<string, unknown>)
+                : r.session && typeof r.session === "object"
+                  ? (r.session as Record<string, unknown>)
+                  : undefined;
+            const matchObj =
+              r.bestMatch && typeof r.bestMatch === "object"
+                ? (r.bestMatch as Record<string, unknown>)
+                : r.match && typeof r.match === "object"
+                  ? (r.match as Record<string, unknown>)
+                  : undefined;
+            const sessionId = String(
+              (typeof headerObj?.id === "string" && headerObj.id) ||
+                (typeof matchObj?.sessionId === "string" && matchObj.sessionId) ||
+                (typeof r.sessionId === "string" && r.sessionId) ||
+                (typeof r.id === "string" && r.id) ||
+                "",
+            );
+            const ws =
+              typeof r.workspaceId === "string" && r.workspaceId
+                ? r.workspaceId
+                : typeof headerObj?.workspaceId === "string" && headerObj.workspaceId
+                  ? headerObj.workspaceId
+                  : typeof headerObj?.cwd === "string" && headerObj.cwd
+                    ? headerObj.cwd
+                    : typeof r.cwd === "string" && r.cwd
+                      ? r.cwd
+                      : undefined;
+            const snippet =
+              typeof matchObj?.snippet === "string"
+                ? matchObj.snippet
+                : typeof r.snippet === "string"
+                  ? r.snippet
+                  : undefined;
+            const updatedAt =
+              typeof matchObj?.time === "number"
+                ? matchObj.time
+                : typeof r.updatedAt === "number"
+                  ? r.updatedAt
+                  : typeof headerObj?.updatedAt === "number"
+                    ? headerObj.updatedAt
+                    : typeof headerObj?.createdAt === "number"
+                      ? headerObj.createdAt
+                      : undefined;
+            return {
+              sessionId,
+              workspaceId: ws,
+              title: typeof r.title === "string" ? r.title : undefined,
+              snippet,
+              updatedAt,
+            };
+          })
+          .filter((item) => item.sessionId.length > 0);
+      }
+
+      if (sessionSearchError !== undefined) {
+        throw sessionSearchError;
+      }
+
+      return [];
+    },
+  };
+}
+
 export interface HostContextLike {
   connection: DshConnectionLike;
   sessionQuery?: DshSessionQueryLike;
+  sessionSearch?: DshSessionSearchServiceLike;
+  auxiliaryModel?: DshAuxiliaryModelServiceLike;
   workspaceRegistry?: DshWorkspaceRegistryLike;
   sessionGraphStoreProvider?: GraphStoreProvider;
   commands?: DshCommandsServiceLike;
@@ -172,20 +334,27 @@ export function createWeaveHostRuntime(
     workspaceRegistry: ctx.workspaceRegistry,
   });
 
-  const nativeSearch: NativeSearchProvider | undefined = ctx.sessionQuery?.searchSessions
-    ? {
-        async searchSessions(query, limit) {
-          const rows = await ctx.sessionQuery!.searchSessions!(query, { limit });
-          return rows.map((r) => ({
-            sessionId: String(r.sessionId ?? r.id ?? ""),
-            workspaceId: typeof r.workspaceId === "string" ? r.workspaceId : undefined,
-            title: typeof r.title === "string" ? r.title : undefined,
-            snippet: typeof r.snippet === "string" ? r.snippet : undefined,
-            updatedAt: typeof r.updatedAt === "number" ? r.updatedAt : undefined,
-          }));
-        },
-      }
-    : undefined;
+  const getSessionSearch = (): DshSessionSearchServiceLike | undefined =>
+    ctx.sessionSearch ??
+    (typeof ctx.get === "function"
+      ? (ctx.get("sessionSearch") as DshSessionSearchServiceLike | undefined)
+      : undefined);
+
+  const nativeSearch: NativeSearchProvider | undefined =
+    typeof ctx.get === "function" || ctx.sessionSearch || ctx.sessionQuery?.searchSessions
+      ? createNativeSearchProvider({
+          getSessionSearch,
+          sessionQuery: ctx.sessionQuery,
+        })
+      : undefined;
+
+  const getAuxiliaryModel = (): DshAuxiliaryModelServiceLike | undefined =>
+    ctx.auxiliaryModel ??
+    (typeof ctx.get === "function"
+      ? (ctx.get("auxiliaryModel") as DshAuxiliaryModelServiceLike | undefined)
+      : undefined);
+
+  let auxiliarySlot: DshAuxiliarySlotLike | undefined;
 
   const llmSummarizer = new LlmSessionSummarizer({
     store,
@@ -199,6 +368,8 @@ export function createWeaveHostRuntime(
       typeof ctx.get === "function"
         ? (ctx.get("agentDefaultModel") as DshDefaultModelServiceLike | undefined)
         : undefined,
+    getAuxiliarySlot: () => auxiliarySlot,
+    getAuxiliaryModel,
     getRecentTurns: () => settingsStore.get().llmSummaryTurns,
   });
 
@@ -217,6 +388,57 @@ export function createWeaveHostRuntime(
 
   let disposed = false;
   const eventDisposers: Array<() => void> = [];
+
+  // DSH 0.4.0+ 优先通过官方公开静态 API `AuxiliaryModel.bindSlot(scope, task, "builtin")` 绑定辅助模型槽位，
+  // 自动继承共享辅助模型 / automatic 候选路由与 lowest 推理档；无 auxiliaryModel 的旧宿主自动静默跳过并回退默认模型
+  const AUXILIARY_SUMMARY_TASK = {
+    id: "session-weave-summary",
+    label: {
+      en: "Session Weave summaries",
+      zh: "鲸织会话摘要",
+    },
+    defaultModel: "auxiliary" as const,
+    defaultEffort: "lowest" as const,
+    notice: "sessionLog" as const,
+  };
+  const bindAuxiliarySummarySlot = (scope: HostContextLike): void => {
+    const aux =
+      scope.auxiliaryModel ??
+      (typeof scope.get === "function"
+        ? (scope.get("auxiliaryModel") as DshAuxiliaryModelServiceLike | undefined)
+        : undefined);
+    const ctor = aux?.constructor as DshAuxiliaryModelConstructorLike | undefined;
+    if (!ctor || typeof ctor.bindSlot !== "function") return;
+    try {
+      auxiliarySlot = ctor.bindSlot(scope, AUXILIARY_SUMMARY_TASK, "builtin");
+      llmSummarizer.invalidateResolvedModel();
+    } catch (err) {
+      ctx.logger?.warn?.("[session-weave] bind auxiliaryModel slot skipped: %s", String(err));
+    }
+  };
+  try {
+    if (typeof ctx.inject === "function") {
+      const fork = ctx.inject(["auxiliaryModel"], (scope) => {
+        if (disposed) return;
+        bindAuxiliarySummarySlot(scope);
+        if (typeof scope.effect === "function") {
+          scope.effect(() => () => {
+            auxiliarySlot = undefined;
+            llmSummarizer.invalidateResolvedModel();
+          });
+        }
+      });
+      if (typeof fork === "function") {
+        eventDisposers.push(fork);
+      } else if (fork && typeof fork.dispose === "function") {
+        eventDisposers.push(() => fork.dispose?.());
+      }
+    } else {
+      bindAuxiliarySummarySlot(ctx);
+    }
+  } catch (err) {
+    ctx.logger?.warn?.("[session-weave] auxiliaryModel injection skipped: %s", String(err));
+  }
 
   // 注册 L2 只读按需深读工具 `read_weave_session`（热重载时自动随 eventDisposers 注销释放）
   let readToolRegistered = false;
@@ -399,17 +621,65 @@ export function createWeaveHostRuntime(
     });
     if (typeof offSessionEvent === "function") eventDisposers.push(offSessionEvent);
 
-    for (const wsEv of ["workspace/session-archived", "workspace/session-unarchived"]) {
-      const offWs = ctx.on(wsEv, () => {
-        const archivedSet = new Set<string>(ctx.workspaceRegistry?.archivedSessionIds ?? []);
-        try {
-          store.syncArchivedSessions(archivedSet);
-        } catch {
-          // Ignore if store not ready yet
-        }
+    const syncArchivedFromHost = (excludeUnarchivingId?: string) => {
+      const archivedSet = new Set<string>(ctx.workspaceRegistry?.archivedSessionIds ?? []);
+      if (excludeUnarchivingId) archivedSet.delete(excludeUnarchivingId);
+      try {
+        store.syncArchivedSessions(archivedSet);
+      } catch {
+        // Ignore if store not ready yet
+      }
+    };
+
+    const offArchived = ctx.on("workspace/session-archived", () => {
+      syncArchivedFromHost();
+    });
+    if (typeof offArchived === "function") eventDisposers.push(offArchived);
+
+    // DSH 0.4.x 实际派发 `workspace/session-unarchiving`（在写回 archivedSessionIds 之前触发）；
+    // 同时保留 `workspace/session-unarchived` 作为旧版本防御性兼容
+    const offUnarchiving = ctx.on("workspace/session-unarchiving", (raw) => {
+      const req = raw as { sessionId?: string } | undefined;
+      const sid = typeof req?.sessionId === "string" ? req.sessionId.trim() : "";
+      syncArchivedFromHost(sid || undefined);
+    });
+    if (typeof offUnarchiving === "function") eventDisposers.push(offUnarchiving);
+
+    const offUnarchived = ctx.on("workspace/session-unarchived", () => {
+      syncArchivedFromHost();
+    });
+    if (typeof offUnarchived === "function") eventDisposers.push(offUnarchived);
+
+    // 监听辅助模型或模型目录变更事件，及时刷新 getStatus() 展示的模型名称
+    for (const modelEvent of ["auxiliary-model/changed", "llm/adapters-updated", "llm/models-updated"]) {
+      const offModelEvent = ctx.on(modelEvent, () => {
+        llmSummarizer.invalidateResolvedModel();
       });
-      if (typeof offWs === "function") eventDisposers.push(offWs);
+      if (typeof offModelEvent === "function") eventDisposers.push(offModelEvent);
     }
+
+    // 永久删除会话时立即清理派生索引与待执行摘要任务，无需等待 5 分钟对账
+    const offDeleted = ctx.on("workspace/session-deleted", (raw) => {
+      const req = raw as { sessionIds?: readonly string[]; sessionId?: string } | undefined;
+      const deletedIds = Array.isArray(req?.sessionIds)
+        ? req.sessionIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+        : typeof req?.sessionId === "string" && req.sessionId.trim()
+          ? [req.sessionId.trim()]
+          : [];
+      try {
+        if (deletedIds.length > 0) {
+          store.markSessionsDeleted(deletedIds);
+          llmSummarizer.cancelPending(new Set(deletedIds));
+        }
+        syncArchivedFromHost();
+      } catch {
+        // Ignore if store not ready yet
+      }
+      if (deletedIds.length === 0) {
+        void sessionIndexer.syncAllSessions().catch(() => undefined);
+      }
+    });
+    if (typeof offDeleted === "function") eventDisposers.push(offDeleted);
 
     // 分层按需引用注入：
     // - 默认注入 L1 精简「关系 + AI 摘要 + 涉及文件」，模型需要代码/日志细节时再调用 `read_weave_session`
@@ -506,6 +776,9 @@ export function createWeaveHostRuntime(
           .catch(() => undefined);
       }, 60_000);
       llmSweepHeartbeat.unref?.();
+
+      // 预热解析当前有效辅助模型（不阻塞启动），确保 getStatus() 在 automatic 模式下立即反映真实选中模型
+      void llmSummarizer.refreshResolvedModel().catch(() => undefined);
 
       // 若已开启自动 LLM 概括，后台温和预热最近 8 条已空闲且未缓存的活跃会话（不阻塞启动）
       if (settingsStore.get().enableLlmSummary) {
