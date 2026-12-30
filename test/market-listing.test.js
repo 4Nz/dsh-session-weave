@@ -20,6 +20,11 @@ describe("DSH Marketplace & Manifest Asset Contract", () => {
       doc.screenshots.length <= MAX_MARKET_SCREENSHOTS,
       `screenshots.json must declare at most ${MAX_MARKET_SCREENSHOTS} screenshots`,
     );
+    assert.equal(
+      doc.screenshots[0],
+      "assets/screenshots/00-logo-cover.png",
+      "logo cover must be the first marketplace screenshot (index 0)",
+    );
 
     const seen = new Set();
     for (const rel of doc.screenshots) {
