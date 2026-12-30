@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.2.0
+
+### Added
+- **Session Cleanup (Automatic Silent Archive) v1**:
+  - Three-stage safety pipeline: protected whitelist (running sessions, pinned sessions, recently active window, opt-out workspaces, parents with unarchived child branches, active Conch routes, `@session`-referenced sessions, manual curation/pins), four configurable screening rules (`emptySession`, `shortNoOutput`, `endedNotification`, `staleOrphan`), and optional auxiliary-model review on the dedicated `session-weave-cleanup` slot (lowest reasoning effort, sanitized metadata only, explicit `KEEP` cooldown, fail-closed on any model/stream error).
+  - Custom keep keywords (matched against tags and optionally titles), single-session permanent keep synced to `user_curation_log`, and sidebar session context-menu toggle for permanent keep / cancel keep.
+  - Reversible host-native archive only (`archiveSession` / `unarchiveSession`, no physical deletion): dry-run preview, run now, opt-in scheduled sweeps (off by default), batch history with one-sentence model reason and token usage, restore / restore-and-keep, restore whole batch, and an Open-session jump from the settings panel.
+  - New authenticated RPCs (`cleanup_status`, `cleanup_run`, `cleanup_batches`, `cleanup_action`) and Migration v3 tables for cleanup batches, items, dismissals, and review cache.
+- **Settings Redesign**: Simplified to a flat two-tab layout (`常规` / `会话清理`) with DSH-native row styling and plain-language copy across both Chinese and English locales.
+- **Marketplace Presentation**: Added root `screenshots.json` with a new dark weave logo cover as the first image plus four feature screenshots so marketplace search cards show a default preview.
+
+### Changed
+- **DSH 0.4.0 Compatibility**:
+  - Workspace registry v3 support (`defaultEnvironmentId`, `environments.mainDirectory/get`, `sessionIds`, `resolveBySession`) with backward compatibility for 0.3.x `Workspace.path`.
+  - Relaxed runtime requirement to `engines.dsh: ">=0.3.0-rc.1 <0.5.0-0"` (supports `0.4.0-rc.x` and `0.4.0`), and added `manifestVersion: 1` plus `@deepseek-ai/dsh-client-commands` / `@deepseek-ai/dsh-client-shortcuts` to client manifest metadata.
+  - Aligned `dsh-session:` reference URIs to canonical `base64url(JSON.stringify(sessionId))` while still decoding legacy drafts.
+  - Host full-text search now prefers `ctx.sessionSearch.search()` with a contract-correct `sessionQuery.searchSessions` fallback (including throw fallback); archive/unarchive/delete events are synced immediately (`workspace/session-unarchiving`, `workspace/session-deleted`).
+  - Auxiliary model routing now uses the public `AuxiliaryModel.bindSlot` / `slot.resolve` contract with `prepareCall(..., configure)` reasoning-effort control and safe fallback to `agentDefaultModel` on 0.3.x hosts.
+  - Standard `ShortcutCommand` shortcut registration (`Mod+Shift+G`) with legacy keydown fallback.
+
+### Fixed
+- **Marketplace Card Preview**: Shipped `screenshots.json` so search-list cards render preview images without opening the detail modal.
+- **Non-Conch Environments**: Cleanup notification copy no longer depends on Conch terminology, and cleanup runs cleanly without Conch installed.
+
 ## 0.1.1
 
 ### Added
@@ -39,4 +63,3 @@
 - **Optional MCP service**:
   - A Streamable HTTP MCP server (`@modelcontextprotocol/sdk`) toggled by `config.enableMcp` (off by default), bound to `127.0.0.1:16800` by default.
   - Exposes `search_weave_sessions`, `get_weave_relations`, and `read_weave_session` for Claude Code / Codex / Antigravity / Hermes / Doubao and other MCP clients.
-
