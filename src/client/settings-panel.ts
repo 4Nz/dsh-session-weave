@@ -5,6 +5,7 @@ import type {
   WorkspaceViewDto,
 } from "../shared/rpc-protocol.js";
 import { WeaveCleanupSettingsSection } from "./cleanup-settings-section.js";
+import type { OpenSessionResult } from "./host-dom-adapter.js";
 import {
   detectChineseLocale,
   detectMacPlatform,
@@ -63,6 +64,10 @@ function formatNumber(n: number): string {
 export function WeaveSettingsPanel(props: {
   rpc?: DshRpcClient;
   getBrand?: () => BrandNames;
+  /** DSH settings.section owner prop: closes the Settings modal or returns from Plugins detail view. */
+  close?: () => void;
+  openSession?: (sessionId: string) => OpenSessionResult;
+  isSessionArchived?: (sessionId: string) => boolean;
   onCacheInvalidate?: () => void;
   onSidebarTagsChange?: (show: boolean) => void;
   onHoverSummaryChange?: (show: boolean) => void;
@@ -106,6 +111,25 @@ export function WeaveSettingsPanel(props: {
   }, [loadAll]);
 
   const busy = pendingAction !== null;
+
+  const handleOpenSession = React.useCallback(
+    (sessionId: string) => {
+      if (!props.openSession) return;
+      const res = props.openSession(sessionId);
+      if (res.ok) {
+        props.close?.();
+        return;
+      }
+      const msg =
+        res.reason === "archived"
+          ? isZh
+            ? "已归档会话需先还原后才能打开查看"
+            : "Restore this archived session before opening it"
+          : res.message || (isZh ? "暂时无法打开该会话" : "Unable to open this session");
+      setNotice({ tone: "warning", text: msg });
+    },
+    [props.openSession, props.close, isZh],
+  );
 
   const updateSettings = async (
     patch: Partial<SettingsPayload>,
@@ -963,6 +987,8 @@ export function WeaveSettingsPanel(props: {
             isZh,
             cleanup: settings.cleanup,
             busy,
+            onOpenSession: props.openSession ? handleOpenSession : undefined,
+            isSessionArchived: props.isSessionArchived,
             onUpdateCleanup: (nextCleanup, successMsg) =>
               updateSettings({ cleanup: nextCleanup }, successMsg),
             onNotice: (n) => setNotice(n),

@@ -71,6 +71,8 @@ export function WeaveCleanupSettingsSection(props: {
   isZh: boolean;
   cleanup: CleanupSettingsDto;
   busy: boolean;
+  onOpenSession?: (sessionId: string) => void;
+  isSessionArchived?: (sessionId: string) => boolean;
   onUpdateCleanup: (patch: CleanupSettingsDto, successMsg: string) => Promise<boolean>;
   onNotice: (notice: { tone: "info" | "success" | "warning" | "danger"; text: string }) => void;
   onCacheInvalidate?: () => void;
@@ -663,7 +665,7 @@ export function WeaveCleanupSettingsSection(props: {
           React.createElement(
             "div",
             { className: "sw-set-row-sub" },
-            isZh ? "自动通知或已完成的中继" : "Finished bot notices or completed relays",
+            isZh ? "自动通知或已完成的提醒会话" : "Automated notices or finished alerts",
           ),
         ),
         React.createElement(
@@ -819,6 +821,17 @@ export function WeaveCleanupSettingsSection(props: {
                     React.createElement(
                       "div",
                       { className: "sw-set-row-ctrl" },
+                      props.onOpenSession && !props.isSessionArchived?.(d.sessionId)
+                        ? React.createElement(
+                            "button",
+                            {
+                              type: "button",
+                              className: "sw-btn-sm sw-btn-open",
+                              onClick: () => props.onOpenSession?.(d.sessionId),
+                            },
+                            isZh ? "打开" : "Open",
+                          )
+                        : null,
                       React.createElement(
                         "button",
                         {
@@ -916,6 +929,19 @@ export function WeaveCleanupSettingsSection(props: {
                       React.createElement(
                         "div",
                         { className: "sw-set-row-ctrl" },
+                        props.onOpenSession &&
+                        !props.isSessionArchived?.(item.sessionId) &&
+                        (latestResult.dryRun || !latestResult.archivedIds.includes(item.sessionId))
+                          ? React.createElement(
+                              "button",
+                              {
+                                type: "button",
+                                className: "sw-btn-sm sw-btn-open",
+                                onClick: () => props.onOpenSession?.(item.sessionId),
+                              },
+                              isZh ? "打开" : "Open",
+                            )
+                          : null,
                         suggestedArchive && latestResult.dryRun
                           ? React.createElement(
                               "button",
@@ -1099,20 +1125,35 @@ export function WeaveCleanupSettingsSection(props: {
                                 ),
                               )
                             : React.createElement(
-                                "span",
-                                {
-                                  className:
-                                    item.status === "restored"
-                                      ? "sw-cln-status-restored"
-                                      : "sw-cln-status-failed",
-                                },
-                                item.status === "restored"
-                                  ? isZh
-                                    ? "已还原"
-                                    : "Restored"
-                                  : isZh
-                                    ? "未归档"
-                                    : "Skipped",
+                                React.Fragment,
+                                null,
+                                props.onOpenSession && !props.isSessionArchived?.(item.sessionId)
+                                  ? React.createElement(
+                                      "button",
+                                      {
+                                        type: "button",
+                                        className: "sw-btn-sm sw-btn-open",
+                                        onClick: () => props.onOpenSession?.(item.sessionId),
+                                      },
+                                      isZh ? "打开" : "Open",
+                                    )
+                                  : null,
+                                React.createElement(
+                                  "span",
+                                  {
+                                    className:
+                                      item.status === "restored"
+                                        ? "sw-cln-status-restored"
+                                        : "sw-cln-status-failed",
+                                  },
+                                  item.status === "restored"
+                                    ? isZh
+                                      ? "已还原"
+                                      : "Restored"
+                                    : isZh
+                                      ? "未归档"
+                                      : "Skipped",
+                                ),
                               ),
                         ),
                       ),

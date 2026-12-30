@@ -1697,6 +1697,8 @@ export function apply(ctx: ClientContextLike): void {
         inject: () => ({
           rpc,
           getBrand,
+          isSessionArchived: (id: string) => isSessionArchivedInHost(ctx, id),
+          openSession: (id: string) => openSessionSafely(ctx, id),
           onCacheInvalidate: () => {
             hoverCache.invalidateAll();
             tagEditor.notifyMutated();

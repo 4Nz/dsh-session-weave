@@ -820,6 +820,106 @@ describe("Session Cleanup: Host runtime slot binding, RPC endpoints & zero write
     }
   });
 
+  it("works cleanly without Conch installed (zero conch edges, no false positives on normal chats, keeps follow-up notices)", async () => {
+    const now = Date.UTC(2026, 11, 30, 12, 0, 0);
+    const old15d = now - 15 * DAY;
+    const store = new SqliteGraphStore(":memory:");
+    await store.init();
+    const settingsStore = new WeaveSettingsStore(null, { enableConchSync: false });
+    settingsStore.update({
+      cleanup: {
+        ...settingsStore.get().cleanup,
+        protectRecentDays: 7,
+        rules: {
+          emptySession: { enabled: false, idleDays: 3 },
+          shortNoOutput: { enabled: false, idleDays: 7 },
+          endedNotification: { enabled: true, idleDays: 7 },
+          staleOrphan: { enabled: false, idleDays: 30 },
+        },
+      },
+    });
+
+    await store.applyMutations({
+      sessions: [
+        { sessionId: "s-normal", workspaceId: "/ws/app", origin: "root", updatedAt: old15d },
+        { sessionId: "s-generic-notice", workspaceId: "/ws/app", origin: "root", updatedAt: old15d },
+        { sessionId: "s-notice-followup", workspaceId: "/ws/app", origin: "root", updatedAt: old15d },
+      ],
+    });
+    store.upsertSessionSummary({
+      sessionId: "s-normal",
+      workspaceId: "/ws/app",
+      title: "修复登录页样式与通知弹窗",
+      summary: "调整了登录页弹窗交互",
+      decision: "",
+      userTurns: 1,
+      assistantTurns: 1,
+      eventCount: 4,
+      updatedAt: old15d,
+    });
+    store.upsertSessionSummary({
+      sessionId: "s-generic-notice",
+      workspaceId: "/ws/app",
+      title: "[通知] 每日构建已完成",
+      summary: "自动构建提醒",
+      decision: "",
+      userTurns: 0,
+      assistantTurns: 1,
+      eventCount: 2,
+      updatedAt: old15d,
+    });
+    store.upsertSessionSummary({
+      sessionId: "s-notice-followup",
+      workspaceId: "/ws/app",
+      title: "[通知] 线上告警排查",
+      summary: "收到告警后继续人工追问排障",
+      decision: "",
+      userTurns: 3,
+      assistantTurns: 3,
+      eventCount: 10,
+      updatedAt: old15d,
+    });
+
+    const facts = store.collectCleanupSessionFacts();
+    assert.equal(facts.length, 3);
+    for (const f of facts) {
+      assert.equal(f.hasActiveConchRoute, false);
+      assert.equal(f.hasAnyConchEdge, false);
+      assert.equal(f.allConchEnded, false);
+    }
+
+    const llm = createMockLlm(async (opts) => {
+      const m = opts.messages[0].content[0].text.match(
+        /<untrusted-sessions>\s*([\s\S]*?)\s*<\/untrusted-sessions>/,
+      );
+      const items = JSON.parse(m[1]);
+      return {
+        text: items.map((it) => `ARCHIVE ${it.id} 一次性提醒会话`).join("\n"),
+        usage: { inputTokens: 60, outputTokens: 15, totalTokens: 75 },
+      };
+    });
+
+    const service = new SessionCleanupService({
+      store,
+      settingsStore,
+      workspaceRegistry: { archivedSessionIds: [], pinnedSessionIds: [], async archiveSession() {} },
+      getSessions: () => ({ list: () => [] }),
+      getLlm: () => llm,
+      getDefaultModel: () => ({ currentSelection: () => ({ provider: "ds", model: "v4" }) }),
+      now: () => now,
+    });
+
+    const dry = await service.runCleanup({ dryRun: true });
+    assert.equal(dry.error, undefined);
+    assert.deepEqual(
+      dry.toArchive.map((i) => i.sessionId),
+      ["s-generic-notice"],
+      "Without Conch, only generic no-followup notification matches; normal and follow-up chats are untouched",
+    );
+
+    await store.close();
+  });
+
   it("enforces minimalist 2-tab Settings UI, plain-language copy without dev jargon, and hides internal ops params", () => {
     const settingsSrc = readFileSync(new URL("../src/client/settings-panel.ts", import.meta.url), "utf8");
     const cleanupSrc = readFileSync(new URL("../src/client/cleanup-settings-section.ts", import.meta.url), "utf8");
@@ -848,6 +948,7 @@ describe("Session Cleanup: Host runtime slot binding, RPC endpoints & zero write
       "沉睡孤岛",
       "一票否决",
       "静默归档",
+      "已完成的中继",
     ];
     for (const term of bannedTerms) {
       assert.equal(
@@ -868,15 +969,22 @@ describe("Session Cleanup: Host runtime slot binding, RPC endpoints & zero write
       "短且没有内容",
       "长期未使用",
       "已结束的通知会话",
+      "自动通知或已完成的提醒会话",
       "始终保留",
       "归档记录",
       "高级选项",
+      "打开",
       "还原全部",
       "还原并保留",
       "模型不确定时会保留会话。",
     ]) {
       assert.ok(clientBundle.includes(expected), `Built client bundle must contain "${expected}"`);
     }
+
+    // 确认设置页跳转会话同时调用 openSession 与宿主 settings.section owner prop close()
+    assert.ok(settingsSrc.includes("props.close?.()"), "Settings panel must invoke owner close() after opening a session");
+    assert.ok(cleanupSrc.includes("onOpenSession"), "Cleanup section must wire Open session button");
+    assert.ok(cleanupSrc.includes("sw-btn-open"), "Cleanup section must render compact Open button");
 
     // 确认不向用户暴露内部运维参数
     for (const hiddenParam of ["maxReviewPerRun", "maxArchivePerRun", "reviewCooldownDays"]) {

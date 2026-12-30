@@ -1332,6 +1332,16 @@ export const WEAVE_CSS = `
   opacity: 0.45;
   cursor: not-allowed;
 }
+.sw-btn-open {
+  background: transparent;
+  border-color: var(--sw-line);
+  color: var(--sw-muted);
+}
+.sw-btn-open:hover:not(:disabled) {
+  background: var(--sw-hover);
+  border-color: var(--sw-rim);
+  color: var(--sw-text);
+}
 
 /* 设置页：低噪声原生表单 */
 .sw-settings {
@@ -1691,6 +1701,9 @@ export const WEAVE_CSS = `
   min-height: 44px;
   padding: 6px 0;
 }
+.sw-set-row-compact .sw-set-row-ctrl {
+  gap: 6px;
+}
 .sw-set-row-main {
   min-width: 0;
   flex: 1;
@@ -1894,6 +1907,13 @@ export const WEAVE_CSS = `
 @media (max-width: 520px) {
   .sw-set-row-sub {
     white-space: normal;
+  }
+  .sw-set-row-compact {
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+  .sw-set-row-compact .sw-set-row-ctrl {
+    margin-left: auto;
   }
 }
 @media (prefers-reduced-motion: reduce) {
