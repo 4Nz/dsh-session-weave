@@ -26,6 +26,7 @@
     "lib",
     "assets/icon.png",
     "assets/screenshots/*.png",
+    "screenshots.json",
     "locale/*.json",
     "cordis.patch.yml",
     "README.md",
