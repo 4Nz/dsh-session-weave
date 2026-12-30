@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Session Weave 鲸织",
-    "description": "大肥鱼游过的每条会话，不再沉底失联：把历史对话、文件、Git 分支与跨 Agent 脉络织成一张本地关系网，悬停见结论、按 ⌘⇧G / Ctrl+Shift+G 或 /weave 随时织回上下文，并支持三层可逆自动静默归档清理低价值会话，完整支持 macOS / Windows / Linux。",
+    "description": "让历史会话随时找得回、用得上：自动整理对话、文件、Git 分支与跨工具关联，悬停查看摘要，按 ⌘⇧G / Ctrl+Shift+G 或 /weave 快速引用历史上下文，还可自动归档不再需要的旧会话并随时还原，完整支持 macOS / Windows / Linux。",
     "detail": "README.md"
   }
 }

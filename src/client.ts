@@ -981,11 +981,11 @@ function WeaveSessionContextMenuSection(props: {
         props.notifyContextMenu?.(
           nextDismissed
             ? brand.isZh
-              ? "已加入鲸织永久保留白名单（不自动归档）"
-              : "Added to Session Weave permanent keep list"
+              ? "已设为始终保留，不会被自动整理"
+              : "Added to Always Keep (skipped during cleanup)"
             : brand.isZh
-              ? "已取消鲸织永久保留"
-              : "Removed from Session Weave permanent keep list",
+              ? "已取消始终保留"
+              : "Removed from Always Keep",
           true,
         );
       } else {
@@ -1046,11 +1046,11 @@ function WeaveSessionContextMenuSection(props: {
         { className: "sw-vopt-text" },
         dismissed
           ? brand.isZh
-            ? "鲸织：取消永久保留"
-            : "Weave: Remove Permanent Keep"
+            ? "取消始终保留"
+            : "Remove Always Keep"
           : brand.isZh
-            ? "鲸织：永久保留（不自动归档）"
-            : "Weave: Keep Forever (Skip Auto-Archive)",
+            ? "始终保留（不自动整理）"
+            : "Always Keep (Skip Cleanup)",
       ),
     ),
   );

@@ -45,10 +45,10 @@ export const AUXILIARY_CLEANUP_TASK = {
 };
 
 export const CLEANUP_RULE_LABELS: Record<string, string> = {
-  emptySession: "空会话 / 无有效回复",
-  shortNoOutput: "极短无产出对话",
-  endedNotification: "已终结通知/中继",
-  staleOrphan: "长期沉睡孤岛",
+  emptySession: "空会话",
+  shortNoOutput: "短且没有内容",
+  endedNotification: "已结束的通知会话",
+  staleOrphan: "长期未使用",
 };
 
 const NOTIFICATION_TITLE_RE =
@@ -406,7 +406,7 @@ export class SessionCleanupService {
       return {
         available: false,
         liveIds: new Set<string>(),
-        error: "宿主 sessions 服务不可用，无法确认运行中会话，已安全跳过自动归档（fail-closed）",
+        error: "暂时无法确认正在使用的会话，本次跳过自动整理",
       };
     }
     try {
@@ -421,7 +421,7 @@ export class SessionCleanupService {
       return {
         available: false,
         liveIds: new Set<string>(),
-        error: `读取运行中会话失败（${err instanceof Error ? err.message : String(err)}），已安全跳过自动归档（fail-closed）`,
+        error: `暂时无法确认正在使用的会话（${err instanceof Error ? err.message : String(err)}），本次跳过自动整理`,
       };
     }
   }
@@ -495,7 +495,7 @@ export class SessionCleanupService {
         verdicts,
         modelId: "",
         usage,
-        error: "DSH 宿主 LLM 服务不可用，已按 fail-closed 原则保留全部待审会话",
+        error: "当前未配置可用模型，已保留全部待确认会话",
       };
     }
 
@@ -513,7 +513,7 @@ export class SessionCleanupService {
         verdicts,
         modelId: "",
         usage,
-        error: "未检测到可用的辅助模型或默认模型，已按 fail-closed 原则保留全部待审会话",
+        error: "当前未配置可用模型，已保留全部待确认会话",
       };
     }
 
@@ -800,7 +800,7 @@ export class SessionCleanupService {
           idleDays: item.idleDays,
           matchedRules: item.matchedRules,
           verdict: "KEEP",
-          reason: cached.reason || "冷却期内沿用上次保留结论",
+          reason: cached.reason || "近期已确认保留",
           fromCooldownCache: true,
         });
         continue;
@@ -841,7 +841,7 @@ export class SessionCleanupService {
         idleDays: item.idleDays,
         matchedRules: item.matchedRules,
         verdict: "direct",
-        reason: "空会话免模型直归档",
+        reason: "没有内容的空会话",
       });
     }
 
@@ -868,8 +868,8 @@ export class SessionCleanupService {
         const reason = isExplicitKeep
           ? v.reason
           : reviewError
-            ? `模型审核失败（fail-closed 保留）：${reviewError}`
-            : "模型未给出 ARCHIVE 判定，默认保留";
+            ? `模型暂不可用，已保留（${reviewError}）`
+            : "模型不确定，已保留";
         keptByModel.push({
           sessionId: item.fact.sessionId,
           workspaceId: item.fact.workspaceId,
@@ -1006,17 +1006,17 @@ export class SessionCleanupService {
       const cwd = metaRow?.cwd || "";
 
       if (metaRow?.optOut || this.isSessionOptOut(wsId, cwd)) {
-        failed.push({ sessionId: sid, reason: "该会话所在工作区已隐私排除，已跳过" });
+        failed.push({ sessionId: sid, reason: "该目录已设为不参与整理，已跳过" });
         continue;
       }
       if (this.store.isCleanupDismissed(sid)) {
-        failed.push({ sessionId: sid, reason: "该会话已加入永久保留白名单，已跳过" });
+        failed.push({ sessionId: sid, reason: "该会话已设为始终保留，已跳过" });
         continue;
       }
       if (!liveProbe.available || liveProbe.liveIds.has(sid)) {
         const why = !liveProbe.available
-          ? liveProbe.error || "无法确认运行中会话，已跳过"
-          : "会话正在运行中，已跳过";
+          ? liveProbe.error || "暂时无法确认是否正在使用，已跳过"
+          : "正在使用中，已跳过";
         failed.push({ sessionId: sid, reason: why });
         batchItems.push({
           sessionId: sid,

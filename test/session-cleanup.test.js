@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -817,6 +817,74 @@ describe("Session Cleanup: Host runtime slot binding, RPC endpoints & zero write
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces minimalist 2-tab Settings UI, plain-language copy without dev jargon, and hides internal ops params", () => {
+    const settingsSrc = readFileSync(new URL("../src/client/settings-panel.ts", import.meta.url), "utf8");
+    const cleanupSrc = readFileSync(new URL("../src/client/cleanup-settings-section.ts", import.meta.url), "utf8");
+    const zhLocale = readFileSync(new URL("../locale/zh.json", import.meta.url), "utf8");
+    const enLocale = readFileSync(new URL("../locale/en.json", import.meta.url), "utf8");
+    const pkgJson = readFileSync(new URL("../package.json", import.meta.url), "utf8");
+    const clientBundle = readFileSync(new URL("../lib/client.js", import.meta.url), "utf8");
+
+    const allUiText = [settingsSrc, cleanupSrc, zhLocale, enLocale, pkgJson].join("\n");
+    const bannedTerms = [
+      "第一层",
+      "第二层",
+      "第三层",
+      "三层机制",
+      "三层可逆自动静默归档",
+      "初筛",
+      "槽位",
+      "Fail-Closed",
+      "fail-closed",
+      "Opt-Out",
+      "KEEP 冷却期",
+      "冷却缓存",
+      "精选业务实体",
+      "关系连线",
+      "定时补漏",
+      "沉睡孤岛",
+      "一票否决",
+      "静默归档",
+    ];
+    for (const term of bannedTerms) {
+      assert.equal(
+        allUiText.includes(term),
+        false,
+        `UI / locale copy must not contain dev jargon: "${term}"`,
+      );
+    }
+
+    // 确认顶层单层 Tab、主按钮、4 行整理对象与折叠区均存在于构建产物中
+    for (const expected of [
+      "常规",
+      "会话清理",
+      "只归档，不删除；随时可以还原。",
+      "查看建议",
+      "立即整理",
+      "空会话",
+      "短且没有内容",
+      "长期未使用",
+      "已结束的通知会话",
+      "始终保留",
+      "归档记录",
+      "高级选项",
+      "还原全部",
+      "还原并保留",
+      "模型不确定时会保留会话。",
+    ]) {
+      assert.ok(clientBundle.includes(expected), `Built client bundle must contain "${expected}"`);
+    }
+
+    // 确认不向用户暴露内部运维参数
+    for (const hiddenParam of ["maxReviewPerRun", "maxArchivePerRun", "reviewCooldownDays"]) {
+      assert.equal(
+        cleanupSrc.includes(hiddenParam),
+        false,
+        `Cleanup UI must not expose internal parameter "${hiddenParam}"`,
+      );
     }
   });
 });
