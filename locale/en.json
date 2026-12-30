@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Session Weave",
-    "description": "No past session sinks out of sight: weaves your DSH conversations, files, Git branches, and cross-agent trails into a local knowledge web — hover for AI takeaways, hit ⌘⇧G / Ctrl+Shift+G or /weave to pull old context right back in. Full support for macOS, Windows, and Linux.",
+    "description": "No past session sinks out of sight: weaves your DSH conversations, files, Git branches, and cross-agent trails into a local knowledge web — hover for AI takeaways, hit ⌘⇧G / Ctrl+Shift+G or /weave to pull old context back in, and keep your sidebar tidy with reversible 3-stage auto-archiving. Full support for macOS, Windows, and Linux.",
     "detail": "README.en.md"
   }
 }

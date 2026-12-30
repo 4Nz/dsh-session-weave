@@ -6,6 +6,7 @@ import {
   extractSessionEventMessage,
   redactSensitiveTokens,
 } from "../shared/event-text.js";
+import { extractExistingMentionIds } from "../services/mention.js";
 import { formalAgentDisplayName } from "./conch-adapter.js";
 import { deterministicEntityId, normalizeAlias } from "./entity-resolver.js";
 import { extractRuleEntities } from "./rule-extractor.js";
@@ -80,9 +81,12 @@ export interface DshRegisteredWorkspaceLike {
 
 export interface DshWorkspaceRegistryLike {
   archivedSessionIds?: readonly string[];
+  pinnedSessionIds?: readonly string[];
   environments?: DshWorkspaceEnvironmentStoreLike;
   list?(): readonly DshRegisteredWorkspaceLike[];
   resolveBySession?(sessionId: string): DshRegisteredWorkspaceLike | undefined;
+  archiveSession?(sessionId: string, options?: { stopActivity?: boolean }): Promise<void>;
+  unarchiveSession?(sessionId: string): Promise<void>;
 }
 
 /**
@@ -556,20 +560,35 @@ export class DshSessionIndexer {
     const incrementalUserTexts: string[] = [];
     const touchedFiles: string[] = [...(existingSummary?.files ?? [])];
     const conchRelayHits: ConchToolRelayHit[] = [];
+    const referencedSessionIds = new Set<string>();
     let maxSeq = minSeq;
+    let totalUserTurns = 0;
+    let totalAssistantTurns = 0;
+    const totalEventCount = Array.isArray(events) ? events.length : -1;
 
     for (let idx = 0; idx < (events ?? []).length; idx++) {
       const ev = events![idx];
+      const parsedAll = extractSessionEventMessage(ev);
+      if (parsedAll) {
+        if (parsedAll.role === "user") {
+          totalUserTurns++;
+          for (const refId of extractExistingMentionIds(parsedAll.text)) {
+            if (refId && refId !== sid) referencedSessionIds.add(refId);
+          }
+        } else if (parsedAll.role === "assistant") {
+          totalAssistantTurns++;
+        }
+      }
+
       const seq = ev.seq ?? 0;
       if (seq > maxSeq) maxSeq = seq;
       if (seq > 0 && seq <= minSeq) continue;
       if (seq === 0 && minSeq > 0) continue;
 
-      const parsedMsg = extractSessionEventMessage(ev);
-      if (parsedMsg) {
-        incrementalTexts.push(...parsedMsg.chunks);
-        if (parsedMsg.role === "user") {
-          incrementalUserTexts.push(...parsedMsg.chunks);
+      if (parsedAll) {
+        incrementalTexts.push(...parsedAll.chunks);
+        if (parsedAll.role === "user") {
+          incrementalUserTexts.push(...parsedAll.chunks);
         }
       }
       const files = extractFilePathsFromEvent(ev);
@@ -611,6 +630,22 @@ export class DshSessionIndexer {
           },
         ],
       });
+    }
+
+    // 2b. @session 显式引用边（用于会话清理第一层白名单保护被引用会话）
+    if (referencedSessionIds.size > 0) {
+      const refEdges: GraphEdge[] = [...referencedSessionIds].map((targetSid) => ({
+        id: `ref:${sid}:${targetSid}`,
+        srcType: "session",
+        srcId: sid,
+        dstType: "session",
+        dstId: targetSid,
+        relation: "references_session",
+        provenance: "native-lineage",
+        confidence: 1.0,
+        updatedAt: params.updatedAt,
+      }));
+      await this.store.applyMutations({ edges: refEdges });
     }
 
     // 3. 从发起会话工具调用提取精确 Conch relayed_to 边（受 enableConchSync 开关控制）
@@ -736,6 +771,13 @@ export class DshSessionIndexer {
       tagsText: tagNames.join(" ") || existingSummary?.tagsText || "",
       files: finalFiles,
       capturedThroughSeq: maxSeq,
+      ...(totalEventCount >= 0
+        ? {
+            userTurns: totalUserTurns,
+            assistantTurns: totalAssistantTurns,
+            eventCount: totalEventCount,
+          }
+        : {}),
       updatedAt: params.updatedAt,
     });
 

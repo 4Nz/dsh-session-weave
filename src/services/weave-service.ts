@@ -26,6 +26,7 @@ import { clampInt } from "../shared/rpc-protocol.js";
 import { planMentionInsertion } from "./mention.js";
 import type { StagedRefMode, StagedSessionRef } from "./reference-context.js";
 import type { LlmSessionSummarizer } from "./llm-summarizer.js";
+import type { SessionCleanupService } from "./session-cleanup.js";
 import { WeaveSettingsStore, type WeaveSettings } from "./settings-store.js";
 import { handleCurateRpc } from "./curate-handlers.js";
 import { StagedRefsManager } from "./staged-refs.js";
@@ -45,6 +46,10 @@ export const WEAVE_ENDPOINTS = [
   "settings_update",
   "rebuild",
   "export_snapshot",
+  "cleanup_status",
+  "cleanup_run",
+  "cleanup_batches",
+  "cleanup_action",
 ] as const;
 
 export type WeaveEndpoint = (typeof WEAVE_ENDPOINTS)[number];
@@ -72,6 +77,8 @@ export interface WeaveServiceOptions {
   nativeSearch?: NativeSearchProvider;
   workspaceRegistry?: DshWorkspaceRegistryLike;
   llmSummarizer?: LlmSessionSummarizer;
+  cleanupService?: SessionCleanupService;
+  onSettingsUpdated?: (settings: WeaveSettings) => void;
   ruleConfig?: RuleExtractConfig;
   defaultMaxReferences?: number;
   backendMeta?: BackendMeta;
@@ -87,6 +94,8 @@ export class WeaveService {
   private readonly nativeSearch?: NativeSearchProvider;
   private readonly workspaceRegistry?: DshWorkspaceRegistryLike;
   private readonly llmSummarizer?: LlmSessionSummarizer;
+  private readonly cleanupService?: SessionCleanupService;
+  private readonly onSettingsUpdated?: (settings: WeaveSettings) => void;
   private readonly baseRuleConfig: RuleExtractConfig;
   private readonly defaultMaxReferences: number;
   private readonly backendMeta: BackendMeta;
@@ -112,6 +121,8 @@ export class WeaveService {
     this.nativeSearch = opts.nativeSearch;
     this.workspaceRegistry = opts.workspaceRegistry;
     this.llmSummarizer = opts.llmSummarizer;
+    this.cleanupService = opts.cleanupService;
+    this.onSettingsUpdated = opts.onSettingsUpdated;
     this.baseRuleConfig = opts.ruleConfig ?? {};
     this.defaultMaxReferences = opts.defaultMaxReferences ?? 3;
     this.backendMeta = opts.backendMeta ?? {
@@ -166,6 +177,10 @@ export class WeaveService {
 
   getStagedRefs(targetSessionId: string): StagedSessionRef[] {
     return this.stagedRefsManager.getStagedRefs(targetSessionId);
+  }
+
+  getAllStagedReferencedSessionIds(): Set<string> {
+    return this.stagedRefsManager.getAllReferencedSessionIds();
   }
 
   /**
@@ -744,6 +759,7 @@ export class WeaveService {
           if (l2Changed && !updated.enableL2Identifiers) {
             this.store.purgeOrphanL2Entities();
           }
+          this.onSettingsUpdated?.(updated);
           return { ok: true, value: { settings: updated } };
         }
 
@@ -755,6 +771,122 @@ export class WeaveService {
         case "export_snapshot": {
           const snapshot = await this.store.exportSignedSnapshot();
           return { ok: true, value: snapshot };
+        }
+
+        case "cleanup_status": {
+          if (!this.cleanupService) {
+            return {
+              ok: false,
+              error: { code: "cleanup_unavailable", message: "会话清理服务未启用" },
+            };
+          }
+          const st = await this.cleanupService.getStatusAsync();
+          return { ok: true, value: st };
+        }
+
+        case "cleanup_run": {
+          if (!this.cleanupService) {
+            return {
+              ok: false,
+              error: { code: "cleanup_unavailable", message: "会话清理服务未启用" },
+            };
+          }
+          const dryRun = Boolean(p.dryRun);
+          const workspaceId =
+            typeof p.workspaceId === "string" && p.workspaceId.trim()
+              ? p.workspaceId.trim()
+              : undefined;
+          const result = await this.cleanupService.runCleanup({
+            dryRun,
+            source: "manual",
+            workspaceId,
+          });
+          return { ok: true, value: result };
+        }
+
+        case "cleanup_batches": {
+          const limit = clampInt(p.limit, 1, 100, 30);
+          return {
+            ok: true,
+            value: {
+              batches: this.store.listCleanupBatches(limit),
+              dismissals: this.store.listCleanupDismissals(),
+            },
+          };
+        }
+
+        case "cleanup_action": {
+          if (!this.cleanupService) {
+            return {
+              ok: false,
+              error: { code: "cleanup_unavailable", message: "会话清理服务未启用" },
+            };
+          }
+          const action = typeof p.action === "string" ? p.action.trim() : "";
+          const sid = typeof p.sessionId === "string" ? p.sessionId.trim() : "";
+          const batchId = typeof p.batchId === "string" ? p.batchId.trim() : "";
+
+          if (action === "apply_preview") {
+            const res = await this.cleanupService.applyPreviewSession(sid);
+            if (!res.ok) {
+              return {
+                ok: false,
+                error: { code: "archive_failed", message: res.reason ?? "归档失败" },
+              };
+            }
+            return { ok: true, value: res };
+          }
+          if (action === "restore_item") {
+            const res = await this.cleanupService.restoreSession(sid, {
+              batchId: batchId || undefined,
+              permanentKeep: Boolean(p.permanentKeep),
+              titleHint: typeof p.titleHint === "string" ? p.titleHint : undefined,
+            });
+            if (!res.ok) {
+              return {
+                ok: false,
+                error: { code: "restore_failed", message: res.reason ?? "还原失败" },
+              };
+            }
+            return { ok: true, value: res };
+          }
+          if (action === "restore_batch") {
+            const res = await this.cleanupService.restoreBatch(batchId);
+            if (!res.ok) {
+              return {
+                ok: false,
+                error: { code: "restore_failed", message: res.reason ?? "整批还原失败" },
+              };
+            }
+            return { ok: true, value: res };
+          }
+          if (action === "dismiss") {
+            if (!sid) {
+              return { ok: false, error: { code: "invalid_session", message: "缺少 sessionId" } };
+            }
+            const res = this.cleanupService.dismissSession(sid, {
+              titleHint: typeof p.titleHint === "string" ? p.titleHint : undefined,
+              reason: typeof p.reason === "string" ? p.reason : undefined,
+            });
+            return { ok: true, value: res };
+          }
+          if (action === "undismiss") {
+            if (!sid) {
+              return { ok: false, error: { code: "invalid_session", message: "缺少 sessionId" } };
+            }
+            const res = this.cleanupService.undismissSession(sid);
+            return { ok: true, value: res };
+          }
+          if (action === "check_dismissed") {
+            if (!sid) {
+              return { ok: false, error: { code: "invalid_session", message: "缺少 sessionId" } };
+            }
+            return { ok: true, value: { sessionId: sid, dismissed: this.cleanupService.isDismissed(sid) } };
+          }
+          return {
+            ok: false,
+            error: { code: "invalid_action", message: `Unknown cleanup action: ${action}` },
+          };
         }
 
         default:

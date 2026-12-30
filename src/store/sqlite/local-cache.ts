@@ -116,6 +116,15 @@ export function upsertSessionSummary(rt: SqliteStoreRuntime, rec: SessionSummary
     const tagsText = rec.tagsText ?? "";
     const filesJson = JSON.stringify(rec.files ?? []);
     const seq = rec.capturedThroughSeq ?? 0;
+    const userTurns = typeof rec.userTurns === "number" && Number.isFinite(rec.userTurns) ? Math.floor(rec.userTurns) : -1;
+    const assistantTurns =
+      typeof rec.assistantTurns === "number" && Number.isFinite(rec.assistantTurns)
+        ? Math.floor(rec.assistantTurns)
+        : -1;
+    const eventCount =
+      typeof rec.eventCount === "number" && Number.isFinite(rec.eventCount)
+        ? Math.floor(rec.eventCount)
+        : -1;
 
     // 若该会话已存在有效的 LLM 摘要缓存，始终保留 AI 摘要与结论不被新轮次规则片段覆盖（静候空闲 LLM 自动刷新）
     const cachedLlm = db
@@ -128,8 +137,9 @@ export function upsertSessionSummary(rt: SqliteStoreRuntime, rec: SessionSummary
     db.prepare(`
       INSERT INTO session_summaries (
         session_id, workspace_id, title, summary, decision, tags_text,
-        files_json, captured_through_seq, updated_at, indexed_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        files_json, captured_through_seq, user_turns, assistant_turns, event_count,
+        updated_at, indexed_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(session_id) DO UPDATE SET
         workspace_id = excluded.workspace_id,
         title = excluded.title,
@@ -138,6 +148,9 @@ export function upsertSessionSummary(rt: SqliteStoreRuntime, rec: SessionSummary
         tags_text = excluded.tags_text,
         files_json = excluded.files_json,
         captured_through_seq = MAX(session_summaries.captured_through_seq, excluded.captured_through_seq),
+        user_turns = CASE WHEN excluded.user_turns >= 0 THEN excluded.user_turns ELSE session_summaries.user_turns END,
+        assistant_turns = CASE WHEN excluded.assistant_turns >= 0 THEN excluded.assistant_turns ELSE session_summaries.assistant_turns END,
+        event_count = CASE WHEN excluded.event_count >= 0 THEN excluded.event_count ELSE session_summaries.event_count END,
         updated_at = MAX(session_summaries.updated_at, excluded.updated_at),
         indexed_at = excluded.indexed_at
     `).run(
@@ -149,6 +162,9 @@ export function upsertSessionSummary(rt: SqliteStoreRuntime, rec: SessionSummary
       tagsText,
       filesJson,
       seq,
+      userTurns,
+      assistantTurns,
+      eventCount,
       rec.updatedAt,
       rec.indexedAt ?? now,
     );
@@ -321,6 +337,9 @@ export function getSessionSummaries(
       tagsText: String(r.tags_text),
       files: JSON.parse(String(r.files_json ?? "[]")),
       capturedThroughSeq: Number(r.captured_through_seq),
+      userTurns: Number(r.user_turns ?? -1),
+      assistantTurns: Number(r.assistant_turns ?? -1),
+      eventCount: Number(r.event_count ?? -1),
       updatedAt: Number(r.updated_at),
       indexedAt: Number(r.indexed_at),
       summarySource: r.summary_source === "llm" ? "llm" : "rule",
@@ -531,6 +550,7 @@ export function purgeWorkspaceData(rt: SqliteStoreRuntime, workspaceId: string):
     const delSum = db.prepare("DELETE FROM session_summaries WHERE session_id = ?");
     const delFts = db.prepare("DELETE FROM fts_summary_trigram WHERE session_id = ?");
     const delLlm = db.prepare("DELETE FROM llm_summary_cache WHERE session_id = ?");
+    const delReview = db.prepare("DELETE FROM cleanup_review_cache WHERE session_id = ?");
     const delEdges = db.prepare(
       "DELETE FROM edges WHERE (src_type = 'session' AND src_id = ?) OR (dst_type = 'session' AND dst_id = ?)",
     );
@@ -538,6 +558,7 @@ export function purgeWorkspaceData(rt: SqliteStoreRuntime, workspaceId: string):
       delSum.run(session_id);
       delFts.run(session_id);
       delLlm.run(session_id);
+      delReview.run(session_id);
       delEdges.run(session_id, session_id);
     }
     rt.recomputeEntityWsStatsInTx(db);

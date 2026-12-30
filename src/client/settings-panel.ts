@@ -11,6 +11,7 @@ import {
   getPlatformShortcuts,
   type BrandNames,
 } from "./platform.js";
+import { WeaveCleanupSettingsSection } from "./cleanup-settings-section.js";
 import { callWeaveRpc, type DshRpcClient } from "./rpc.js";
 
 type HealthPayload = HealthPayloadDto;
@@ -618,6 +619,19 @@ export function WeaveSettingsPanel(props: {
             }),
           ),
         )
+      : null,
+    // 2b. 会话清理（自动静默归档）
+    settings?.cleanup
+      ? React.createElement(WeaveCleanupSettingsSection, {
+          rpc: props.rpc,
+          isZh: brand.isZh,
+          cleanup: settings.cleanup,
+          busy,
+          onUpdateCleanup: (nextCleanup, successMsg) =>
+            updateSettings({ cleanup: nextCleanup }, successMsg, false),
+          onNotice: (n) => setNotice(n),
+          onCacheInvalidate: props.onCacheInvalidate,
+        })
       : null,
     // 3. 高级设置（默认折叠）
     settings

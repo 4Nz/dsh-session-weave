@@ -6,145 +6,42 @@ import {
 import { extractSessionEventMessage, redactSensitiveTokens } from "../shared/event-text.js";
 import { clampInt } from "../shared/rpc-protocol.js";
 import type { SqliteGraphStore } from "../store/sqlite-store.js";
+import {
+  hasAuxiliaryProvider,
+  readDefaultModelSelection,
+  resolveAuxiliaryOrPrimarySelection,
+  type DshAuxiliaryModelConstructorLike,
+  type DshAuxiliaryModelServiceLike,
+  type DshAuxiliarySelectionLike,
+  type DshAuxiliarySlotDescriptorLike,
+  type DshAuxiliarySlotLike,
+  type DshAuxiliaryTaskPreferenceLike,
+  type DshDefaultModelServiceLike,
+  type DshLlmConfigureCall,
+  type DshLlmModelInfoLike,
+  type DshLlmModelSelection,
+  type DshLlmServiceLike,
+  type DshLlmStreamChunk,
+  type DshPreparedLlmCall,
+  type ResolvedModelSelection,
+} from "./auxiliary-route.js";
 import type { WeaveSettingsStore } from "./settings-store.js";
 
-export interface DshLlmModelSelection {
-  provider?: string;
-  model?: string;
-}
-
-export interface DshDefaultModelServiceLike {
-  currentSelection?(): DshLlmModelSelection | undefined;
-}
-
-export interface DshLlmModelInfoLike {
-  provider?: string;
-  id?: string;
-  name?: string;
-  reasoning?: {
-    efforts?: ReadonlyArray<{ id: string; [key: string]: unknown }>;
-    [key: string]: unknown;
-  };
-  [key: string]: unknown;
-}
-
-export type DshLlmConfigureCall = (
-  controls: Readonly<Record<string, unknown>>,
-  model: Readonly<DshLlmModelInfoLike>,
-) => Record<string, unknown>;
-
-export interface DshAuxiliarySlotDescriptorLike {
-  readonly rowId?: string;
-  readonly settingsNs: string;
-  readonly notice?: "history" | "fullAccess" | "sessionLog";
-  readonly id: string;
-  readonly label: Record<string, string>;
-  readonly defaultModel: "primary" | "auxiliary";
-  readonly defaultEffort: "lowest" | "inherit";
-}
-
-export interface DshAuxiliaryTaskPreferenceLike {
-  model?: { provider: string; model: string } | "auxiliary" | "primary" | undefined;
-  reasoningEffort?: string | undefined;
-}
-
-export interface DshAuxiliarySelectionLike {
-  readonly route: { provider: string; model: string };
-  readonly requestedEffort?: string;
-  readonly configure?: DshLlmConfigureCall;
-}
-
-export interface DshAuxiliarySlotLike {
-  resolve(
-    primary?:
-      | { provider: string; model: string }
-      | (() => Promise<{ provider: string; model: string } | undefined>),
-    signal?: AbortSignal,
-  ): Promise<DshAuxiliarySelectionLike>;
-}
-
-/**
- * DSH 0.4.0 `@deepseek-ai/dsh-auxiliary-model` 公开实例契约：
- * - `list()` / `previewAutomatic(catalog)` / `registerPreference(task, read)`
- * - 静态方法 `AuxiliaryModel.bindSlot(ctx, task, page?)` 返回 `AuxiliarySlot`
- */
-export interface DshAuxiliaryModelServiceLike {
-  list?(): readonly DshAuxiliarySlotDescriptorLike[];
-  previewAutomatic?(
-    catalog: ReadonlyMap<string, readonly { id: string }[] | null>,
-  ): { provider: string; model: string } | "primary" | null;
-  registerPreference?(
-    task: string,
-    read: () => DshAuxiliaryTaskPreferenceLike,
-  ): () => void;
-}
-
-export interface DshAuxiliaryModelConstructorLike {
-  bindSlot?<TCtx>(
-    ctx: TCtx,
-    task: Omit<DshAuxiliarySlotDescriptorLike, "settingsNs" | "rowId">,
-    page?: "bundle" | "builtin",
-  ): DshAuxiliarySlotLike;
-}
-
-export interface DshLlmStreamChunk {
-  type: string;
-  text?: string;
-  block?: { type?: string; text?: string };
-}
-
-export interface DshPreparedLlmCall {
-  config: {
-    provider: string;
-    model: string;
-    [key: string]: unknown;
-  };
-  stream(options: {
-    provider: string;
-    model: string;
-    system?: string;
-    messages: Array<{
-      role: "user";
-      content: Array<{ type: "text"; text: string }>;
-    }>;
-    signal?: AbortSignal;
-    [key: string]: unknown;
-  }): AsyncIterable<DshLlmStreamChunk>;
-}
-
-export interface DshLlmServiceLike {
-  listProviders?(): ReadonlyArray<{ id: string; name?: string }>;
-  listModels?(provider: string): Promise<ReadonlyArray<{ id: string; name?: string }>>;
-  isModelInCatalog?(provider: string, model: string): Promise<boolean>;
-  prepareCall?(
-    config: { provider: string; model: string; [key: string]: unknown },
-    signal?: AbortSignal,
-    configure?: DshLlmConfigureCall,
-  ): Promise<DshPreparedLlmCall>;
-}
-
-interface ResolvedModelSelection {
-  route: { provider: string; model: string };
-  requestedEffort?: string;
-  configure?: DshLlmConfigureCall;
-}
-
-function createReasoningEffortConfigure(requestedEffort?: string): DshLlmConfigureCall {
-  const effort = typeof requestedEffort === "string" && requestedEffort.trim() ? requestedEffort.trim() : undefined;
-  return (controls, info) => {
-    const levels = info?.reasoning?.efforts;
-    if (effort !== undefined) {
-      if (Array.isArray(levels)) {
-        const supported = levels.find((item) => item?.id === effort);
-        if (supported) return { ...controls, reasoningEffort: supported.id };
-      } else {
-        return { ...controls, reasoningEffort: effort };
-      }
-    }
-    const lowest = Array.isArray(levels) ? levels[0] : undefined;
-    return lowest?.id ? { ...controls, reasoningEffort: lowest.id } : { ...controls };
-  };
-}
+export type {
+  DshAuxiliaryModelConstructorLike,
+  DshAuxiliaryModelServiceLike,
+  DshAuxiliarySelectionLike,
+  DshAuxiliarySlotDescriptorLike,
+  DshAuxiliarySlotLike,
+  DshAuxiliaryTaskPreferenceLike,
+  DshDefaultModelServiceLike,
+  DshLlmConfigureCall,
+  DshLlmModelInfoLike,
+  DshLlmModelSelection,
+  DshLlmServiceLike,
+  DshLlmStreamChunk,
+  DshPreparedLlmCall,
+};
 
 export interface LlmSummaryOutcome {
   ok: boolean;
@@ -379,15 +276,10 @@ export class LlmSessionSummarizer {
   }
 
   private hasAuxiliaryProvider(): boolean {
-    try {
-      const slot = this.getAuxiliarySlot?.();
-      if (slot && typeof slot.resolve === "function") return true;
-      const aux = this.getAuxiliaryModel?.();
-      if (aux && typeof aux.previewAutomatic === "function") return true;
-    } catch {
-      // Ignore provider read errors
-    }
-    return false;
+    return hasAuxiliaryProvider({
+      getAuxiliarySlot: this.getAuxiliarySlot,
+      getAuxiliaryModel: this.getAuxiliaryModel,
+    });
   }
 
   invalidateResolvedModel(): void {
@@ -590,134 +482,29 @@ export class LlmSessionSummarizer {
     }
   }
 
-  private normalizeRoute(sel: DshLlmModelSelection | null | undefined): { provider: string; model: string } | null {
-    const provider = typeof sel?.provider === "string" ? sel.provider.trim() : "";
-    const model = typeof sel?.model === "string" ? sel.model.trim() : "";
-    return provider && model ? { provider, model } : null;
-  }
-
   private safeDefaultSelection(): { provider: string; model: string } | null {
-    try {
-      const sel = this.getDefaultModel()?.currentSelection?.();
-      return this.normalizeRoute(sel);
-    } catch {
-      // Ignore model service errors
-    }
-    return null;
-  }
-
-  private async resolvePrimarySelection(
-    llm: DshLlmServiceLike,
-  ): Promise<{ provider: string; model: string } | undefined> {
-    const def = this.safeDefaultSelection();
-    if (def) return def;
-
-    if (typeof llm.listProviders === "function" && typeof llm.listModels === "function") {
-      try {
-        const providers = llm.listProviders();
-        for (const p of providers) {
-          const models = await llm.listModels(p.id);
-          if (models.length > 0 && models[0]?.id) {
-            return { provider: p.id, model: models[0].id };
-          }
-        }
-      } catch {
-        // Ignore catalog errors
-      }
-    }
-    return undefined;
-  }
-
-  private async resolveAuxiliarySelection(
-    llm: DshLlmServiceLike,
-    signal?: AbortSignal,
-  ): Promise<ResolvedModelSelection | null> {
-    // 1. 优先通过官方 AuxiliaryModel.bindSlot(ctx, task) 绑定的 AuxiliarySlot.resolve(primary, signal)
-    try {
-      const slot = this.getAuxiliarySlot?.();
-      if (slot && typeof slot.resolve === "function") {
-        const resolved = await slot.resolve(() => this.resolvePrimarySelection(llm), signal);
-        const route = this.normalizeRoute(resolved?.route);
-        if (route) {
-          const configure =
-            typeof resolved.configure === "function"
-              ? resolved.configure
-              : resolved.requestedEffort !== undefined
-                ? createReasoningEffortConfigure(resolved.requestedEffort)
-                : undefined;
-          return {
-            route,
-            ...(resolved.requestedEffort !== undefined ? { requestedEffort: resolved.requestedEffort } : {}),
-            ...(configure ? { configure } : {}),
-          };
-        }
-      }
-    } catch (err) {
-      if (signal?.aborted) throw err;
-      // Fallback to public previewAutomatic / primary route below
-    }
-
-    // 2. 若未绑定 slot 但宿主存在 auxiliaryModel，仅通过公开 API previewAutomatic(catalog) 预览自动候选
-    try {
-      const aux = this.getAuxiliaryModel?.();
-      if (
-        aux &&
-        typeof aux.previewAutomatic === "function" &&
-        typeof llm.listProviders === "function" &&
-        typeof llm.listModels === "function"
-      ) {
-        const providers = llm.listProviders();
-        if (providers.length > 0) {
-          const catalog = new Map<string, readonly { id: string }[] | null>();
-          for (const p of providers) {
-            if (!p?.id) continue;
-            if (signal?.aborted) break;
-            try {
-              catalog.set(p.id, await llm.listModels(p.id));
-            } catch {
-              catalog.set(p.id, null);
-            }
-          }
-          const preview = aux.previewAutomatic(catalog);
-          if (preview && preview !== "primary") {
-            const route = this.normalizeRoute(preview);
-            if (route) {
-              return {
-                route,
-                configure: createReasoningEffortConfigure(),
-              };
-            }
-          }
-        }
-      }
-    } catch (err) {
-      if (signal?.aborted) throw err;
-      // Fallback to primary selection below
-    }
-
-    return null;
+    return readDefaultModelSelection(this.getDefaultModel);
   }
 
   private async resolveModelSelection(
     llm: DshLlmServiceLike,
     signal?: AbortSignal,
   ): Promise<ResolvedModelSelection | null> {
-    const auxSel = await this.resolveAuxiliarySelection(llm, signal);
-    if (auxSel) {
+    const selection = await resolveAuxiliaryOrPrimarySelection(
+      llm,
+      {
+        getDefaultModel: this.getDefaultModel,
+        getAuxiliarySlot: this.getAuxiliarySlot,
+        getAuxiliaryModel: this.getAuxiliaryModel,
+      },
+      signal,
+    );
+    if (selection) {
       this.resolvedModelCache = {
-        model: `${auxSel.route.provider}/${auxSel.route.model}`,
+        model: `${selection.route.provider}/${selection.route.model}`,
         resolvedAt: Date.now(),
       };
-      return auxSel;
-    }
-
-    const primary = await this.resolvePrimarySelection(llm);
-    if (primary) {
-      this.resolvedModelCache = {
-        model: `${primary.provider}/${primary.model}`,
-        resolvedAt: Date.now(),
-      };
-      return { route: primary };
+      return selection;
     }
 
     this.resolvedModelCache = null;

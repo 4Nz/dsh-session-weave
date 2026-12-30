@@ -12,13 +12,18 @@ import {
   type DshWorkspaceRegistryLike,
 } from "./indexer/session-sync.js";
 import {
-  LlmSessionSummarizer,
-  type DshAuxiliaryModelConstructorLike,
+  bindAuxiliaryModelSlot,
   type DshAuxiliaryModelServiceLike,
   type DshAuxiliarySlotLike,
   type DshDefaultModelServiceLike,
   type DshLlmServiceLike,
-} from "./services/llm-summarizer.js";
+} from "./services/auxiliary-route.js";
+import { LlmSessionSummarizer } from "./services/llm-summarizer.js";
+import {
+  AUXILIARY_CLEANUP_TASK,
+  SessionCleanupService,
+  type DshSessionsServiceLike,
+} from "./services/session-cleanup.js";
 import {
   createManageSessionTagsTool,
   createReadWeaveSessionTool,
@@ -355,23 +360,61 @@ export function createWeaveHostRuntime(
       : undefined);
 
   let auxiliarySlot: DshAuxiliarySlotLike | undefined;
+  let cleanupAuxiliarySlot: DshAuxiliarySlotLike | undefined;
+
+  const getLlm = (): DshLlmServiceLike | undefined =>
+    typeof ctx.get === "function" ? (ctx.get("llm") as DshLlmServiceLike | undefined) : undefined;
+  const getDefaultModel = (): DshDefaultModelServiceLike | undefined =>
+    typeof ctx.get === "function"
+      ? (ctx.get("agentDefaultModel") as DshDefaultModelServiceLike | undefined)
+      : undefined;
+  const getSessions = (): DshSessionsServiceLike | undefined =>
+    typeof ctx.get === "function"
+      ? (ctx.get("sessions") as DshSessionsServiceLike | undefined)
+      : undefined;
 
   const llmSummarizer = new LlmSessionSummarizer({
     store,
     settingsStore,
     sessionQuery: ctx.sessionQuery,
-    getLlm: () =>
-      typeof ctx.get === "function"
-        ? (ctx.get("llm") as DshLlmServiceLike | undefined)
-        : undefined,
-    getDefaultModel: () =>
-      typeof ctx.get === "function"
-        ? (ctx.get("agentDefaultModel") as DshDefaultModelServiceLike | undefined)
-        : undefined,
+    getLlm,
+    getDefaultModel,
     getAuxiliarySlot: () => auxiliarySlot,
     getAuxiliaryModel,
     getRecentTurns: () => settingsStore.get().llmSummaryTurns,
   });
+
+  let serviceRef: WeaveService | null = null;
+  let nextAutoCleanupAt: number | null = null;
+
+  const cleanupService = new SessionCleanupService({
+    store,
+    settingsStore,
+    sessionQuery: ctx.sessionQuery,
+    workspaceRegistry: ctx.workspaceRegistry,
+    getSessions,
+    getLlm,
+    getDefaultModel,
+    getAuxiliarySlot: () => cleanupAuxiliarySlot,
+    getAuxiliaryModel,
+    getStagedReferencedSessionIds: () =>
+      serviceRef?.getAllStagedReferencedSessionIds() ?? new Set<string>(),
+  });
+
+  const refreshCleanupSchedule = () => {
+    const cs = settingsStore.get().cleanup;
+    if (!cs.enabled) {
+      nextAutoCleanupAt = null;
+      cleanupService.setNextAutoRunAt(null);
+      return;
+    }
+    const now = Date.now();
+    const intervalMs = cs.intervalHours * 3_600_000;
+    if (nextAutoCleanupAt === null || nextAutoCleanupAt - now > intervalMs) {
+      nextAutoCleanupAt = now + Math.min(120_000, intervalMs);
+    }
+    cleanupService.setNextAutoRunAt(nextAutoCleanupAt);
+  };
 
   const service = new WeaveService({
     store,
@@ -382,9 +425,12 @@ export function createWeaveHostRuntime(
     nativeSearch,
     workspaceRegistry: ctx.workspaceRegistry,
     llmSummarizer,
+    cleanupService,
+    onSettingsUpdated: () => refreshCleanupSchedule(),
     defaultMaxReferences: config.defaultMaxReferences ?? 3,
     backendMeta,
   });
+  serviceRef = service;
 
   let disposed = false;
   const eventDisposers: Array<() => void> = [];
@@ -401,30 +447,37 @@ export function createWeaveHostRuntime(
     defaultEffort: "lowest" as const,
     notice: "sessionLog" as const,
   };
-  const bindAuxiliarySummarySlot = (scope: HostContextLike): void => {
-    const aux =
-      scope.auxiliaryModel ??
-      (typeof scope.get === "function"
-        ? (scope.get("auxiliaryModel") as DshAuxiliaryModelServiceLike | undefined)
-        : undefined);
-    const ctor = aux?.constructor as DshAuxiliaryModelConstructorLike | undefined;
-    if (!ctor || typeof ctor.bindSlot !== "function") return;
+  const bindAuxiliarySlots = (scope: HostContextLike): void => {
     try {
-      auxiliarySlot = ctor.bindSlot(scope, AUXILIARY_SUMMARY_TASK, "builtin");
-      llmSummarizer.invalidateResolvedModel();
+      const sumSlot = bindAuxiliaryModelSlot(scope, AUXILIARY_SUMMARY_TASK, "builtin");
+      if (sumSlot) {
+        auxiliarySlot = sumSlot;
+        llmSummarizer.invalidateResolvedModel();
+      }
     } catch (err) {
-      ctx.logger?.warn?.("[session-weave] bind auxiliaryModel slot skipped: %s", String(err));
+      ctx.logger?.warn?.("[session-weave] bind auxiliaryModel summary slot skipped: %s", String(err));
+    }
+    try {
+      const cleanSlot = bindAuxiliaryModelSlot(scope, AUXILIARY_CLEANUP_TASK, "builtin");
+      if (cleanSlot) {
+        cleanupAuxiliarySlot = cleanSlot;
+        cleanupService.invalidateResolvedModel();
+      }
+    } catch (err) {
+      ctx.logger?.warn?.("[session-weave] bind auxiliaryModel cleanup slot skipped: %s", String(err));
     }
   };
   try {
     if (typeof ctx.inject === "function") {
       const fork = ctx.inject(["auxiliaryModel"], (scope) => {
         if (disposed) return;
-        bindAuxiliarySummarySlot(scope);
+        bindAuxiliarySlots(scope);
         if (typeof scope.effect === "function") {
           scope.effect(() => () => {
             auxiliarySlot = undefined;
+            cleanupAuxiliarySlot = undefined;
             llmSummarizer.invalidateResolvedModel();
+            cleanupService.invalidateResolvedModel();
           });
         }
       });
@@ -434,7 +487,7 @@ export function createWeaveHostRuntime(
         eventDisposers.push(() => fork.dispose?.());
       }
     } else {
-      bindAuxiliarySummarySlot(ctx);
+      bindAuxiliarySlots(ctx);
     }
   } catch (err) {
     ctx.logger?.warn?.("[session-weave] auxiliaryModel injection skipped: %s", String(err));
@@ -641,6 +694,13 @@ export function createWeaveHostRuntime(
     const offUnarchiving = ctx.on("workspace/session-unarchiving", (raw) => {
       const req = raw as { sessionId?: string } | undefined;
       const sid = typeof req?.sessionId === "string" ? req.sessionId.trim() : "";
+      if (sid) {
+        try {
+          store.markCleanupItemsRestored({ sessionIds: [sid] });
+        } catch {
+          // Ignore if store not ready
+        }
+      }
       syncArchivedFromHost(sid || undefined);
     });
     if (typeof offUnarchiving === "function") eventDisposers.push(offUnarchiving);
@@ -654,6 +714,7 @@ export function createWeaveHostRuntime(
     for (const modelEvent of ["auxiliary-model/changed", "llm/adapters-updated", "llm/models-updated"]) {
       const offModelEvent = ctx.on(modelEvent, () => {
         llmSummarizer.invalidateResolvedModel();
+        cleanupService.invalidateResolvedModel();
       });
       if (typeof offModelEvent === "function") eventDisposers.push(offModelEvent);
     }
@@ -714,6 +775,8 @@ export function createWeaveHostRuntime(
   let conchTimer: ReturnType<typeof setInterval> | null = null;
   let reconcileTimer: ReturnType<typeof setInterval> | null = null;
   let llmSweepHeartbeat: ReturnType<typeof setInterval> | null = null;
+  let cleanupBootTimer: ReturnType<typeof setTimeout> | null = null;
+  let cleanupHeartbeat: ReturnType<typeof setInterval> | null = null;
   let lastSweepAt = Date.now();
 
   const storeInitPromise = store.init();
@@ -779,6 +842,40 @@ export function createWeaveHostRuntime(
 
       // 预热解析当前有效辅助模型（不阻塞启动），确保 getStatus() 在 automatic 模式下立即反映真实选中模型
       void llmSummarizer.refreshResolvedModel().catch(() => undefined);
+      void cleanupService.refreshResolvedModel().catch(() => undefined);
+
+      // 自动静默归档调度：启动稳定 2 分钟后首次检查，此后按 intervalHours 定时巡检
+      const triggerAutoCleanupIfDue = () => {
+        if (disposed) return;
+        const cs = settingsStore.get().cleanup;
+        if (!cs.enabled) {
+          nextAutoCleanupAt = null;
+          cleanupService.setNextAutoRunAt(null);
+          return;
+        }
+        const now = Date.now();
+        if (nextAutoCleanupAt !== null && now < nextAutoCleanupAt) return;
+        const nextTs = now + cs.intervalHours * 3_600_000;
+        nextAutoCleanupAt = nextTs;
+        cleanupService.setNextAutoRunAt(nextTs);
+        void cleanupService
+          .runCleanup({ dryRun: false, source: "auto" })
+          .catch((err) => {
+            ctx.logger?.warn?.("[session-weave] auto cleanup run failed: %s", String(err));
+          });
+      };
+
+      refreshCleanupSchedule();
+      cleanupBootTimer = setTimeout(() => {
+        cleanupBootTimer = null;
+        triggerAutoCleanupIfDue();
+      }, 120_000);
+      cleanupBootTimer.unref?.();
+
+      cleanupHeartbeat = setInterval(() => {
+        triggerAutoCleanupIfDue();
+      }, 300_000);
+      cleanupHeartbeat.unref?.();
 
       // 若已开启自动 LLM 概括，后台温和预热最近 8 条已空闲且未缓存的活跃会话（不阻塞启动）
       if (settingsStore.get().enableLlmSummary) {
@@ -830,6 +927,15 @@ export function createWeaveHostRuntime(
         clearInterval(llmSweepHeartbeat);
         llmSweepHeartbeat = null;
       }
+      if (cleanupBootTimer) {
+        clearTimeout(cleanupBootTimer);
+        cleanupBootTimer = null;
+      }
+      if (cleanupHeartbeat) {
+        clearInterval(cleanupHeartbeat);
+        cleanupHeartbeat = null;
+      }
+      cleanupService.dispose();
       llmSummarizer.dispose();
       sessionIndexer.dispose();
       for (const dispose of eventDisposers.reverse()) {

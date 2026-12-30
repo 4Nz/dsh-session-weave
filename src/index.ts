@@ -214,6 +214,8 @@ export * from "./indexer/rule-extractor.js";
 export * from "./indexer/conch-adapter.js";
 export * from "./indexer/search.js";
 export * from "./indexer/session-sync.js";
+export * from "./services/auxiliary-route.js";
 export * from "./services/mention.js";
+export * from "./services/session-cleanup.js";
 export * from "./services/settings-store.js";
 export * from "./services/weave-service.js";
