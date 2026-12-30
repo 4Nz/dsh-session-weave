@@ -23,11 +23,18 @@ import type {
   WorkspaceSummary,
 } from "./graph-store.js";
 import { LATEST_SCHEMA_VERSION, runMigrations } from "./migrations.js";
+import * as cleanup from "./sqlite/cleanup.js";
 import * as curation from "./sqlite/curation.js";
 import * as graphQueries from "./sqlite/graph-queries.js";
 import * as localCache from "./sqlite/local-cache.js";
 import * as snapshot from "./sqlite/snapshot.js";
 import type {
+  CleanupBatchItemRecord,
+  CleanupBatchRecord,
+  CleanupBatchSource,
+  CleanupDismissalRecord,
+  CleanupReviewCacheEntry,
+  CleanupSessionFact,
   LlmSummaryCacheEntry,
   LocalTextHit,
   SessionMetaRecord,
@@ -37,6 +44,12 @@ import type {
 } from "./sqlite/types.js";
 
 export type {
+  CleanupBatchItemRecord,
+  CleanupBatchRecord,
+  CleanupBatchSource,
+  CleanupDismissalRecord,
+  CleanupReviewCacheEntry,
+  CleanupSessionFact,
   LlmSummaryCacheEntry,
   LocalTextHit,
   SessionMetaRecord,
@@ -697,6 +710,7 @@ export class SqliteGraphStore implements GraphStore {
       const delSum = db.prepare("DELETE FROM session_summaries WHERE session_id = ?");
       const delFts = db.prepare("DELETE FROM fts_summary_trigram WHERE session_id = ?");
       const delLlm = db.prepare("DELETE FROM llm_summary_cache WHERE session_id = ?");
+      const delReview = db.prepare("DELETE FROM cleanup_review_cache WHERE session_id = ?");
       const delEdges = db.prepare(
         "DELETE FROM edges WHERE (src_type = 'session' AND src_id = ?) OR (dst_type = 'session' AND dst_id = ?)",
       );
@@ -709,6 +723,7 @@ export class SqliteGraphStore implements GraphStore {
         delSum.run(sid);
         delFts.run(sid);
         delLlm.run(sid);
+        delReview.run(sid);
         delEdges.run(sid, sid);
       }
       if (marked > 0) this.recomputeEntityWsStatsInTx(db);
@@ -726,6 +741,7 @@ export class SqliteGraphStore implements GraphStore {
       const delSum = db.prepare("DELETE FROM session_summaries WHERE session_id = ?");
       const delFts = db.prepare("DELETE FROM fts_summary_trigram WHERE session_id = ?");
       const delLlm = db.prepare("DELETE FROM llm_summary_cache WHERE session_id = ?");
+      const delReview = db.prepare("DELETE FROM cleanup_review_cache WHERE session_id = ?");
       const delEdges = db.prepare(
         "DELETE FROM edges WHERE (src_type = 'session' AND src_id = ?) OR (dst_type = 'session' AND dst_id = ?)",
       );
@@ -736,6 +752,7 @@ export class SqliteGraphStore implements GraphStore {
           delSum.run(session_id);
           delFts.run(session_id);
           delLlm.run(session_id);
+          delReview.run(session_id);
           delEdges.run(session_id, session_id);
         }
       }
@@ -950,6 +967,72 @@ export class SqliteGraphStore implements GraphStore {
     lastSyncedAt: number;
   } | null {
     return localCache.getSyncState(this.rt, sourceName);
+  }
+
+  // ============== 会话清理账本、白名单与审核缓存（委派至 sqlite/cleanup.ts） ==============
+
+  dismissCleanupSession(
+    sessionId: string,
+    opts?: { titleHint?: string; reason?: string; recordCuration?: boolean },
+  ): boolean {
+    return cleanup.dismissCleanupSession(this.rt, sessionId, opts);
+  }
+
+  undismissCleanupSession(sessionId: string, opts?: { recordCuration?: boolean }): boolean {
+    return cleanup.undismissCleanupSession(this.rt, sessionId, opts);
+  }
+
+  isCleanupDismissed(sessionId: string): boolean {
+    return cleanup.isCleanupDismissed(this.rt, sessionId);
+  }
+
+  listCleanupDismissals(): CleanupDismissalRecord[] {
+    return cleanup.listCleanupDismissals(this.rt);
+  }
+
+  getCleanupReviewCache(sessionIds: string[]): Record<string, CleanupReviewCacheEntry> {
+    return cleanup.getCleanupReviewCache(this.rt, sessionIds);
+  }
+
+  upsertCleanupReviewCache(entries: CleanupReviewCacheEntry[]): void {
+    cleanup.upsertCleanupReviewCache(this.rt, entries);
+  }
+
+  deleteCleanupReviewCache(sessionIds: Iterable<string>): void {
+    cleanup.deleteCleanupReviewCache(this.rt, sessionIds);
+  }
+
+  createCleanupBatch(
+    batch: {
+      id: string;
+      source: CleanupBatchSource;
+      archivedCount: number;
+      failedCount: number;
+      modelId?: string;
+      inputTokens?: number;
+      outputTokens?: number;
+      totalTokens?: number;
+      createdAt?: number;
+    },
+    items: Array<Omit<CleanupBatchItemRecord, "batchId">>,
+  ): CleanupBatchRecord {
+    return cleanup.createCleanupBatch(this.rt, batch, items);
+  }
+
+  getCleanupBatch(batchId: string): CleanupBatchRecord | null {
+    return cleanup.getCleanupBatch(this.rt, batchId);
+  }
+
+  listCleanupBatches(limit = 30): CleanupBatchRecord[] {
+    return cleanup.listCleanupBatches(this.rt, limit);
+  }
+
+  markCleanupItemsRestored(params: { batchId?: string; sessionIds: string[] }): number {
+    return cleanup.markCleanupItemsRestored(this.rt, params);
+  }
+
+  collectCleanupSessionFacts(opts?: { workspaceId?: string }): CleanupSessionFact[] {
+    return cleanup.collectCleanupSessionFacts(this.rt, opts);
   }
 
   // ============== 快照导入导出（委派至 sqlite/snapshot.ts） ==============

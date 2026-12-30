@@ -870,9 +870,31 @@ function WeaveViewOptionsMenuInjector(props: {
   );
 }
 
+function MenuShieldIcon() {
+  return React.createElement(
+    "svg",
+    { viewBox: "0 0 16 16", width: 14, height: 14, fill: "none", "aria-hidden": true },
+    React.createElement("path", {
+      d: "M8 2.2 13 4.2v3.6c0 2.9-2 4.9-5 6-3-1.1-5-3.1-5-6V4.2L8 2.2Z",
+      stroke: "currentColor",
+      strokeWidth: 1.35,
+      strokeLinejoin: "round",
+    }),
+    React.createElement("path", {
+      d: "M5.8 8.1 7.3 9.6 10.4 6.5",
+      stroke: "currentColor",
+      strokeWidth: 1.35,
+      strokeLinecap: "round",
+      strokeLinejoin: "round",
+    }),
+  );
+}
+
+const sessionDismissedCache = new Map<string, boolean>();
+
 /**
  * 会话右键菜单独立扩展分区（挂载在 DSH 原生 `sidebar.workspaces.session.menu.item` 槽位）：
- * 样式与工作区视图选项里的「显示增强 [Weave]」保持一致，独立分隔，提供「管理标签」与「AI 概括此会话摘要」。
+ * 样式与工作区视图选项里的「显示增强 [Weave]」保持一致，独立分隔，提供「管理标签」、「AI 概括此会话摘要」与「永久保留（不自动归档）」。
  */
 function WeaveSessionContextMenuSection(props: {
   sessionId?: string;
@@ -892,7 +914,31 @@ function WeaveSessionContextMenuSection(props: {
   };
 
   const sid = props.sessionId?.trim() ?? "";
+  const [dismissed, setDismissed] = React.useState<boolean>(() =>
+    sid ? Boolean(sessionDismissedCache.get(sid)) : false,
+  );
+
+  React.useEffect(() => {
+    if (!sid || !props.rpc) return;
+    let alive = true;
+    setDismissed(Boolean(sessionDismissedCache.get(sid)));
+    void callWeaveRpc<{ sessionId: string; dismissed: boolean }>(props.rpc, "cleanup_action", {
+      action: "check_dismissed",
+      sessionId: sid,
+    }).then((res) => {
+      if (!alive || !res.ok || !res.value) return;
+      const val = Boolean(res.value.dismissed);
+      sessionDismissedCache.set(sid, val);
+      setDismissed(val);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [sid, props.rpc]);
+
   if (!sid) return null;
+
+  const brand = props.getBrand();
 
   const handleManageTags = (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -919,6 +965,37 @@ function WeaveSessionContextMenuSection(props: {
     });
   };
 
+  const handleTogglePermanentKeep = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    dismissMenu();
+    const nextDismissed = !dismissed;
+    sessionDismissedCache.set(sid, nextDismissed);
+    setDismissed(nextDismissed);
+    void callWeaveRpc(props.rpc, "cleanup_action", {
+      action: nextDismissed ? "dismiss" : "undismiss",
+      sessionId: sid,
+      titleHint: props.displayTitle,
+    }).then((res) => {
+      if (res.ok) {
+        props.tagEditor.notifyMutated();
+        props.notifyContextMenu?.(
+          nextDismissed
+            ? brand.isZh
+              ? "已设为始终保留，不会被自动整理"
+              : "Added to Always Keep (skipped during cleanup)"
+            : brand.isZh
+              ? "已取消始终保留"
+              : "Removed from Always Keep",
+          true,
+        );
+      } else {
+        sessionDismissedCache.set(sid, !nextDismissed);
+        setDismissed(!nextDismissed);
+        props.notifyContextMenu?.(res.error?.message ?? "操作失败", false);
+      }
+    });
+  };
+
   return React.createElement(
     "div",
     { className: "sw-ctx-weave-section", role: "presentation" },
@@ -926,8 +1003,8 @@ function WeaveSessionContextMenuSection(props: {
     React.createElement(
       "div",
       { className: "sw-vopt-label" },
-      React.createElement("span", null, "会话增强"),
-      React.createElement("span", { className: "sw-vopt-badge" }, props.getBrand().shortName),
+      React.createElement("span", null, brand.isZh ? "会话增强" : "Session Weave"),
+      React.createElement("span", { className: "sw-vopt-badge" }, brand.shortName),
     ),
     React.createElement(
       "button",
@@ -938,7 +1015,7 @@ function WeaveSessionContextMenuSection(props: {
         onClick: handleManageTags,
       },
       React.createElement("span", { className: "sw-vopt-icon" }, React.createElement(MenuTagIcon)),
-      React.createElement("span", { className: "sw-vopt-text" }, "管理标签"),
+      React.createElement("span", { className: "sw-vopt-text" }, brand.isZh ? "管理标签" : "Manage Tags"),
     ),
     React.createElement(
       "button",
@@ -949,7 +1026,32 @@ function WeaveSessionContextMenuSection(props: {
         onClick: handleSummarize,
       },
       React.createElement("span", { className: "sw-vopt-icon" }, React.createElement(MenuSummaryIcon)),
-      React.createElement("span", { className: "sw-vopt-text" }, "AI 概括此会话摘要"),
+      React.createElement(
+        "span",
+        { className: "sw-vopt-text" },
+        brand.isZh ? "AI 概括此会话摘要" : "Summarize with AI",
+      ),
+    ),
+    React.createElement(
+      "button",
+      {
+        type: "button",
+        role: "menuitem",
+        className: "sw-vopt-item",
+        onClick: handleTogglePermanentKeep,
+      },
+      React.createElement("span", { className: "sw-vopt-icon" }, React.createElement(MenuShieldIcon)),
+      React.createElement(
+        "span",
+        { className: "sw-vopt-text" },
+        dismissed
+          ? brand.isZh
+            ? "取消始终保留"
+            : "Remove Always Keep"
+          : brand.isZh
+            ? "始终保留（不自动整理）"
+            : "Always Keep (Skip Cleanup)",
+      ),
     ),
   );
 }
@@ -1595,6 +1697,8 @@ export function apply(ctx: ClientContextLike): void {
         inject: () => ({
           rpc,
           getBrand,
+          isSessionArchived: (id: string) => isSessionArchivedInHost(ctx, id),
+          openSession: (id: string) => openSessionSafely(ctx, id),
           onCacheInvalidate: () => {
             hoverCache.invalidateAll();
             tagEditor.notifyMutated();

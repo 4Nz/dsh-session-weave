@@ -72,6 +72,16 @@ export class StagedRefsManager {
     return [...(this.stagedRefs.get(targetSessionId.trim()) ?? [])];
   }
 
+  getAllReferencedSessionIds(): Set<string> {
+    const out = new Set<string>();
+    for (const refs of this.stagedRefs.values()) {
+      for (const r of refs) {
+        if (r.sessionId) out.add(r.sessionId);
+      }
+    }
+    return out;
+  }
+
   async applyToStepMessages(
     targetSessionId: string,
     messages: unknown[],

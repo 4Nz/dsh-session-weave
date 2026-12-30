@@ -12,6 +12,47 @@ import {
 import { dirname } from "node:path";
 import { normalizeWorkspacePath } from "../shared/event-text.js";
 
+export interface CleanupRuleSetting {
+  enabled: boolean;
+  idleDays: number;
+}
+
+export interface WeaveCleanupSettings {
+  enabled: boolean;
+  intervalHours: 6 | 12 | 24;
+  protectRecentDays: number;
+  keepKeywords: string[];
+  matchKeywordsInTitle: boolean;
+  emptyDirectArchive: boolean;
+  rules: {
+    emptySession: CleanupRuleSetting;
+    shortNoOutput: CleanupRuleSetting;
+    endedNotification: CleanupRuleSetting;
+    staleOrphan: CleanupRuleSetting;
+  };
+  reviewCooldownDays: number;
+  maxReviewPerRun: number;
+  maxArchivePerRun: number;
+}
+
+export const DEFAULT_CLEANUP_SETTINGS: WeaveCleanupSettings = {
+  enabled: false,
+  intervalHours: 24,
+  protectRecentDays: 7,
+  keepKeywords: [],
+  matchKeywordsInTitle: true,
+  emptyDirectArchive: true,
+  rules: {
+    emptySession: { enabled: true, idleDays: 3 },
+    shortNoOutput: { enabled: true, idleDays: 7 },
+    endedNotification: { enabled: true, idleDays: 7 },
+    staleOrphan: { enabled: true, idleDays: 30 },
+  },
+  reviewCooldownDays: 14,
+  maxReviewPerRun: 50,
+  maxArchivePerRun: 30,
+};
+
 export interface WeaveSettings {
   enableConchSync: boolean;
   enableL2Identifiers: boolean;
@@ -25,6 +66,7 @@ export interface WeaveSettings {
   optOutWorkspaces: string[];
   defaultMaxHops: 1 | 2;
   maxReferencesOverride: number | null;
+  cleanup: WeaveCleanupSettings;
 }
 
 export const DEFAULT_WEAVE_SETTINGS: WeaveSettings = {
@@ -40,6 +82,16 @@ export const DEFAULT_WEAVE_SETTINGS: WeaveSettings = {
   optOutWorkspaces: [],
   defaultMaxHops: 1,
   maxReferencesOverride: null,
+  cleanup: {
+    ...DEFAULT_CLEANUP_SETTINGS,
+    keepKeywords: [],
+    rules: {
+      emptySession: { ...DEFAULT_CLEANUP_SETTINGS.rules.emptySession },
+      shortNoOutput: { ...DEFAULT_CLEANUP_SETTINGS.rules.shortNoOutput },
+      endedNotification: { ...DEFAULT_CLEANUP_SETTINGS.rules.endedNotification },
+      staleOrphan: { ...DEFAULT_CLEANUP_SETTINGS.rules.staleOrphan },
+    },
+  },
 };
 
 function sanitizeStringList(input: unknown, maxLen = 64, maxItems = 100): string[] {
@@ -70,6 +122,94 @@ function sanitizeWorkspaceList(input: unknown, maxLen = 1024, maxItems = 200): s
     if (out.length >= maxItems) break;
   }
   return out;
+}
+
+function sanitizeRuleSetting(
+  raw: unknown,
+  base: CleanupRuleSetting,
+  minDays: number,
+  maxDays: number,
+): CleanupRuleSetting {
+  const obj = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  const enabled = typeof obj.enabled === "boolean" ? obj.enabled : base.enabled;
+  const idleDays =
+    typeof obj.idleDays === "number" &&
+    Number.isInteger(obj.idleDays) &&
+    obj.idleDays >= minDays &&
+    obj.idleDays <= maxDays
+      ? obj.idleDays
+      : base.idleDays;
+  return { enabled, idleDays };
+}
+
+export function normalizeCleanupSettings(
+  raw: unknown,
+  base: WeaveCleanupSettings = DEFAULT_CLEANUP_SETTINGS,
+): WeaveCleanupSettings {
+  const r = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  const rawRules = r.rules && typeof r.rules === "object" ? (r.rules as Record<string, unknown>) : {};
+  const intervalHours: 6 | 12 | 24 =
+    r.intervalHours === 6 || r.intervalHours === 12 || r.intervalHours === 24
+      ? r.intervalHours
+      : base.intervalHours;
+  const protectRecentDays =
+    typeof r.protectRecentDays === "number" &&
+    Number.isInteger(r.protectRecentDays) &&
+    r.protectRecentDays >= 1 &&
+    r.protectRecentDays <= 365
+      ? r.protectRecentDays
+      : base.protectRecentDays;
+  const reviewCooldownDays =
+    typeof r.reviewCooldownDays === "number" &&
+    Number.isInteger(r.reviewCooldownDays) &&
+    r.reviewCooldownDays >= 1 &&
+    r.reviewCooldownDays <= 365
+      ? r.reviewCooldownDays
+      : base.reviewCooldownDays;
+  const maxReviewPerRun =
+    typeof r.maxReviewPerRun === "number" &&
+    Number.isInteger(r.maxReviewPerRun) &&
+    r.maxReviewPerRun >= 1 &&
+    r.maxReviewPerRun <= 200
+      ? r.maxReviewPerRun
+      : base.maxReviewPerRun;
+  const maxArchivePerRun =
+    typeof r.maxArchivePerRun === "number" &&
+    Number.isInteger(r.maxArchivePerRun) &&
+    r.maxArchivePerRun >= 1 &&
+    r.maxArchivePerRun <= 200
+      ? r.maxArchivePerRun
+      : base.maxArchivePerRun;
+
+  return {
+    enabled: typeof r.enabled === "boolean" ? r.enabled : base.enabled,
+    intervalHours,
+    protectRecentDays,
+    keepKeywords:
+      r.keepKeywords !== undefined
+        ? sanitizeStringList(r.keepKeywords, 48, 100)
+        : [...base.keepKeywords],
+    matchKeywordsInTitle:
+      typeof r.matchKeywordsInTitle === "boolean"
+        ? r.matchKeywordsInTitle
+        : base.matchKeywordsInTitle,
+    emptyDirectArchive:
+      typeof r.emptyDirectArchive === "boolean" ? r.emptyDirectArchive : base.emptyDirectArchive,
+    rules: {
+      emptySession: sanitizeRuleSetting(rawRules.emptySession, base.rules.emptySession, 1, 365),
+      shortNoOutput: sanitizeRuleSetting(rawRules.shortNoOutput, base.rules.shortNoOutput, 1, 365),
+      endedNotification: sanitizeRuleSetting(
+        rawRules.endedNotification,
+        base.rules.endedNotification,
+        1,
+        365,
+      ),
+      staleOrphan: sanitizeRuleSetting(rawRules.staleOrphan, base.rules.staleOrphan, 1, 730),
+    },
+    reviewCooldownDays,
+    maxReviewPerRun,
+    maxArchivePerRun,
+  };
 }
 
 export function normalizeWeaveSettings(
@@ -130,6 +270,7 @@ export function normalizeWeaveSettings(
     defaultMaxHops:
       r.defaultMaxHops === 1 || r.defaultMaxHops === 2 ? r.defaultMaxHops : base.defaultMaxHops,
     maxReferencesOverride: maxRef,
+    cleanup: normalizeCleanupSettings(r.cleanup, base.cleanup),
   };
 }
 
@@ -153,7 +294,12 @@ export class WeaveSettingsStore {
       } catch {
         // 配置文件损坏时绝不静默清空隐私排除列表并立刻后台索引：保留备份并关闭自动 LLM 概括，等待用户确认
         corrupted = true;
-        this.current = { ...this.current, enableLlmSummary: false, enableConchSync: false };
+        this.current = {
+          ...this.current,
+          enableLlmSummary: false,
+          enableConchSync: false,
+          cleanup: { ...this.current.cleanup, enabled: false },
+        };
         try {
           copyFileSync(this.filePath, `${this.filePath}.corrupt.${Date.now()}`);
         } catch {
@@ -170,6 +316,16 @@ export class WeaveSettingsStore {
       ...this.current,
       customKeywords: [...this.current.customKeywords],
       optOutWorkspaces: [...this.current.optOutWorkspaces],
+      cleanup: {
+        ...this.current.cleanup,
+        keepKeywords: [...this.current.cleanup.keepKeywords],
+        rules: {
+          emptySession: { ...this.current.cleanup.rules.emptySession },
+          shortNoOutput: { ...this.current.cleanup.rules.shortNoOutput },
+          endedNotification: { ...this.current.cleanup.rules.endedNotification },
+          staleOrphan: { ...this.current.cleanup.rules.staleOrphan },
+        },
+      },
     };
   }
 

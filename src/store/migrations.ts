@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 
-export const LATEST_SCHEMA_VERSION = 2;
+export const LATEST_SCHEMA_VERSION = 3;
 
 interface Migration {
   version: number;
@@ -174,6 +174,71 @@ const MIGRATIONS: Migration[] = [
           summary       TEXT NOT NULL DEFAULT '',
           decision      TEXT NOT NULL DEFAULT '',
           summarized_at INTEGER NOT NULL
+        ) STRICT;
+      `);
+    },
+  },
+  {
+    version: 3,
+    up(db) {
+      db.exec(`
+        -- 会话活动统计列（-1 表示尚未统计，旧缓存由清理扫描器按需补查）
+        ALTER TABLE session_summaries ADD COLUMN user_turns INTEGER NOT NULL DEFAULT -1;
+        ALTER TABLE session_summaries ADD COLUMN assistant_turns INTEGER NOT NULL DEFAULT -1;
+        ALTER TABLE session_summaries ADD COLUMN event_count INTEGER NOT NULL DEFAULT -1;
+
+        -- 自动/手动归档清理批次账本（可逆，仅记录宿主原生归档）
+        CREATE TABLE IF NOT EXISTS cleanup_batches (
+          id            TEXT PRIMARY KEY,
+          source        TEXT NOT NULL,
+          archived_cnt  INTEGER NOT NULL DEFAULT 0,
+          failed_cnt    INTEGER NOT NULL DEFAULT 0,
+          model_id      TEXT NOT NULL DEFAULT '',
+          input_tokens  INTEGER NOT NULL DEFAULT 0,
+          output_tokens INTEGER NOT NULL DEFAULT 0,
+          total_tokens  INTEGER NOT NULL DEFAULT 0,
+          created_at    INTEGER NOT NULL,
+          restored_at   INTEGER DEFAULT NULL
+        ) STRICT;
+
+        CREATE INDEX IF NOT EXISTS idx_cleanup_batches_created
+          ON cleanup_batches(created_at DESC);
+
+        -- 批次内单条会话明细与模型理由快照
+        CREATE TABLE IF NOT EXISTS cleanup_batch_items (
+          batch_id           TEXT NOT NULL REFERENCES cleanup_batches(id) ON DELETE CASCADE,
+          session_id         TEXT NOT NULL,
+          workspace_id       TEXT NOT NULL DEFAULT '',
+          title_snapshot     TEXT NOT NULL DEFAULT '',
+          matched_rules_json TEXT NOT NULL DEFAULT '[]',
+          model_verdict      TEXT NOT NULL DEFAULT '',
+          model_reason       TEXT NOT NULL DEFAULT '',
+          status             TEXT NOT NULL DEFAULT 'applied',
+          error_detail       TEXT NOT NULL DEFAULT '',
+          updated_at         INTEGER NOT NULL,
+          PRIMARY KEY (batch_id, session_id)
+        ) STRICT;
+
+        CREATE INDEX IF NOT EXISTS idx_cleanup_batch_items_sid
+          ON cleanup_batch_items(session_id, status);
+
+        -- 手动永久保留名单（同步记录到 user_curation_log，重建索引不丢失）
+        CREATE TABLE IF NOT EXISTS cleanup_dismissals (
+          session_id  TEXT PRIMARY KEY,
+          title_hint  TEXT NOT NULL DEFAULT '',
+          reason      TEXT NOT NULL DEFAULT 'user_keep',
+          created_at  INTEGER NOT NULL
+        ) STRICT;
+
+        -- 模型审核 KEEP 冷却缓存（防止定时巡检反复重审未更新的保留会话）
+        CREATE TABLE IF NOT EXISTS cleanup_review_cache (
+          session_id         TEXT PRIMARY KEY,
+          session_updated_at INTEGER NOT NULL DEFAULT 0,
+          verdict            TEXT NOT NULL,
+          reason             TEXT NOT NULL DEFAULT '',
+          model_id           TEXT NOT NULL DEFAULT '',
+          reviewed_at        INTEGER NOT NULL,
+          expires_at         INTEGER NOT NULL
         ) STRICT;
       `);
     },

@@ -167,7 +167,9 @@ export interface CurationOp {
     | "add_alias"
     | "dismiss_suggestion"
     | "add_session_tag"
-    | "remove_session_tag";
+    | "remove_session_tag"
+    | "dismiss_cleanup"
+    | "undismiss_cleanup";
   payload: Record<string, unknown>;
   createdAt: number;
 }

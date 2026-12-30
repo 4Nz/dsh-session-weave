@@ -251,6 +251,120 @@ export interface HealthPayloadDto {
   defaultMaxHops?: 1 | 2;
 }
 
+export interface CleanupRuleSettingDto {
+  enabled: boolean;
+  idleDays: number;
+}
+
+export interface CleanupSettingsDto {
+  enabled: boolean;
+  intervalHours: 6 | 12 | 24;
+  protectRecentDays: number;
+  keepKeywords: string[];
+  matchKeywordsInTitle: boolean;
+  emptyDirectArchive: boolean;
+  rules: {
+    emptySession: CleanupRuleSettingDto;
+    shortNoOutput: CleanupRuleSettingDto;
+    endedNotification: CleanupRuleSettingDto;
+    staleOrphan: CleanupRuleSettingDto;
+  };
+  reviewCooldownDays: number;
+  maxReviewPerRun: number;
+  maxArchivePerRun: number;
+}
+
+export interface CleanupTokenUsageDto {
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+}
+
+export interface CleanupPreviewItemDto {
+  sessionId: string;
+  workspaceId: string;
+  title: string;
+  summary: string;
+  tags: string[];
+  idleDays: number;
+  matchedRules: string[];
+  verdict: "direct" | "ARCHIVE" | "KEEP" | "SKIP";
+  reason: string;
+  fromCooldownCache?: boolean;
+}
+
+export interface CleanupRunResultDto {
+  runId: string;
+  dryRun: boolean;
+  source: "auto" | "manual" | "dry_run_apply";
+  startedAt: number;
+  finishedAt: number;
+  modelId: string;
+  usage: CleanupTokenUsageDto;
+  scannedCount: number;
+  protectedCount: number;
+  protectedBreakdown: Record<string, number>;
+  preliminaryCount: number;
+  cooldownSkippedCount: number;
+  toArchive: CleanupPreviewItemDto[];
+  keptByModel: CleanupPreviewItemDto[];
+  archivedIds: string[];
+  failed: Array<{ sessionId: string; reason: string }>;
+  batchId?: string;
+  error?: string;
+  failClosedReason?: string;
+}
+
+export interface CleanupStatusPayloadDto {
+  running: boolean;
+  phase: "idle" | "scanning" | "reviewing" | "archiving";
+  dryRun: boolean;
+  startedAt: number;
+  done: number;
+  total: number;
+  modelId?: string;
+  modelAvailable: boolean;
+  canArchive: boolean;
+  nextAutoRunAt: number | null;
+  lastRun: CleanupRunResultDto | null;
+  lastError: string | null;
+}
+
+export interface CleanupBatchItemDto {
+  batchId: string;
+  sessionId: string;
+  workspaceId: string;
+  titleSnapshot: string;
+  matchedRules: string[];
+  modelVerdict: string;
+  modelReason: string;
+  status: "applied" | "restored" | "failed";
+  errorDetail: string;
+  updatedAt: number;
+}
+
+export interface CleanupBatchDto {
+  id: string;
+  source: "auto" | "manual" | "dry_run_apply";
+  archivedCount: number;
+  failedCount: number;
+  modelId: string;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  createdAt: number;
+  restoredAt: number | null;
+  items: CleanupBatchItemDto[];
+}
+
+export interface CleanupDismissalDto {
+  sessionId: string;
+  title: string;
+  workspaceId: string;
+  reason: string;
+  createdAt: number;
+}
+
 export interface SettingsPayloadDto {
   enableConchSync: boolean;
   enableL2Identifiers: boolean;
@@ -264,4 +378,5 @@ export interface SettingsPayloadDto {
   optOutWorkspaces: string[];
   defaultMaxHops: 1 | 2;
   maxReferencesOverride: number | null;
+  cleanup: CleanupSettingsDto;
 }

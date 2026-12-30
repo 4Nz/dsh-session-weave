@@ -16,10 +16,86 @@ export interface SessionSummaryRecord {
   tagsText?: string;
   files?: string[];
   capturedThroughSeq?: number;
+  userTurns?: number;
+  assistantTurns?: number;
+  eventCount?: number;
   updatedAt: number;
   indexedAt?: number;
   summarySource?: "llm" | "rule";
   archived?: boolean;
+}
+
+export type CleanupBatchSource = "auto" | "manual" | "dry_run_apply";
+
+export interface CleanupBatchItemRecord {
+  batchId: string;
+  sessionId: string;
+  workspaceId: string;
+  titleSnapshot: string;
+  matchedRules: string[];
+  modelVerdict: string;
+  modelReason: string;
+  status: "applied" | "restored" | "failed";
+  errorDetail: string;
+  updatedAt: number;
+}
+
+export interface CleanupBatchRecord {
+  id: string;
+  source: CleanupBatchSource;
+  archivedCount: number;
+  failedCount: number;
+  modelId: string;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  createdAt: number;
+  restoredAt: number | null;
+  items: CleanupBatchItemRecord[];
+}
+
+export interface CleanupDismissalRecord {
+  sessionId: string;
+  title: string;
+  workspaceId: string;
+  reason: string;
+  createdAt: number;
+}
+
+export interface CleanupReviewCacheEntry {
+  sessionId: string;
+  sessionUpdatedAt: number;
+  verdict: "KEEP" | "ARCHIVE";
+  reason: string;
+  modelId: string;
+  reviewedAt: number;
+  expiresAt: number;
+}
+
+export interface CleanupSessionFact {
+  sessionId: string;
+  workspaceId: string;
+  cwd: string;
+  origin: string;
+  updatedAt: number;
+  title: string;
+  summary: string;
+  decision: string;
+  hasLlmSummary: boolean;
+  llmDecision: string;
+  files: string[];
+  capturedThroughSeq: number;
+  userTurns: number;
+  assistantTurns: number;
+  eventCount: number;
+  tags: Array<{ entityId: string; name: string; kind: string; manual: boolean; pinned: boolean }>;
+  hasManualOrPinnedCuration: boolean;
+  hasActiveLineageChild: boolean;
+  hasActiveConchRoute: boolean;
+  hasAnyConchEdge: boolean;
+  allConchEnded: boolean;
+  referencedByActiveSession: boolean;
+  dismissed: boolean;
 }
 
 export interface LlmSummaryCacheEntry {

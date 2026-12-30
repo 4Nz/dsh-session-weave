@@ -1558,12 +1558,17 @@ describe("Host /api/session-weave/* routes, client bundle loader, settings opt-o
       });
       await runtime.ready;
 
-      // Verify slot was declared via AuxiliaryModel.bindSlot with defaultEffort: 'lowest'
+      // Verify both auxiliary slots (summary + cleanup) were declared via AuxiliaryModel.bindSlot with defaultEffort: 'lowest'
       const declaredSlots = auxInstance.list();
-      assert.equal(declaredSlots.length, 1);
-      assert.equal(declaredSlots[0].id, "session-weave-summary");
-      assert.equal(declaredSlots[0].defaultModel, "auxiliary");
-      assert.equal(declaredSlots[0].defaultEffort, "lowest");
+      assert.equal(declaredSlots.length, 2);
+      assert.deepEqual(
+        declaredSlots.map((s) => s.id),
+        ["session-weave-summary", "session-weave-cleanup"],
+      );
+      for (const slot of declaredSlots) {
+        assert.equal(slot.defaultModel, "auxiliary");
+        assert.equal(slot.defaultEffort, "lowest");
+      }
 
       // Automatic mode: health (getStatusAsync) must show actual selected auxiliary model, NOT agentDefaultModel
       const healthAuto = await runtime.call("health", {});

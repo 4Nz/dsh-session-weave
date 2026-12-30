@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { deterministicEntityId, normalizeAlias } from "../../indexer/entity-resolver.js";
 import type { CurationOp, EdgeKey, EntityKind, KindFamily } from "../graph-store.js";
+import { dismissCleanupSession, undismissCleanupSession } from "./cleanup.js";
 import type { SqliteStoreRuntime } from "./types.js";
 
 export function appendCurationInTx(db: DatabaseSync, op: CurationOp): void {
@@ -558,6 +559,16 @@ export async function replayCurationLog(
       });
     } else if (op.opType === "remove_session_tag") {
       await removeSessionTag(rt, String(p.sessionId ?? ""), String(p.tagName ?? ""), {
+        recordCuration: false,
+      });
+    } else if (op.opType === "dismiss_cleanup") {
+      dismissCleanupSession(rt, String(p.sessionId ?? ""), {
+        titleHint: typeof p.titleHint === "string" ? p.titleHint : undefined,
+        reason: typeof p.reason === "string" ? p.reason : undefined,
+        recordCuration: false,
+      });
+    } else if (op.opType === "undismiss_cleanup") {
+      undismissCleanupSession(rt, String(p.sessionId ?? ""), {
         recordCuration: false,
       });
     }
