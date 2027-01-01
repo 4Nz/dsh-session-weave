@@ -268,8 +268,14 @@ export function OverlayGraphCanvas(props: OverlayGraphCanvasProps): React.ReactE
               React.createElement(
                 "linearGradient",
                 { id: "sw-card-grad", x1: "0%", y1: "0%", x2: "0%", y2: "100%" },
-                React.createElement("stop", { offset: "0%", stopColor: "#303037" }),
-                React.createElement("stop", { offset: "100%", stopColor: "#24242a" }),
+                React.createElement("stop", {
+                  offset: "0%",
+                  style: { stopColor: "var(--sw-svg-card-top)" },
+                }),
+                React.createElement("stop", {
+                  offset: "100%",
+                  style: { stopColor: "var(--sw-svg-card-bottom)" },
+                }),
               ),
               React.createElement(
                 "filter",
@@ -278,8 +284,10 @@ export function OverlayGraphCanvas(props: OverlayGraphCanvasProps): React.ReactE
                   dx: 0,
                   dy: 3,
                   stdDeviation: 4,
-                  floodColor: "#000000",
-                  floodOpacity: 0.32,
+                  style: {
+                    floodColor: "var(--sw-svg-shadow-color)",
+                    floodOpacity: "var(--sw-svg-shadow-opacity)",
+                  },
                 }),
               ),
             ),
@@ -296,17 +304,17 @@ export function OverlayGraphCanvas(props: OverlayGraphCanvasProps): React.ReactE
               const stroke =
                 isSpotlightEdge || isHoverEdge
                   ? e.tone === "conch"
-                    ? "#6bd6b0"
+                    ? "var(--sw-agent)"
                     : e.tone === "service"
-                      ? "#7bc9ef"
+                      ? "var(--sw-service)"
                       : e.tone === "feature"
-                        ? "#c4a7ed"
+                        ? "var(--sw-feature)"
                         : e.tone === "concept"
-                          ? "#e7bd80"
-                          : "#b6baff"
+                          ? "var(--sw-concept)"
+                          : "var(--sw-current)"
                   : e.tone === "conch"
-                    ? "rgb(107 214 176 / 45%)"
-                    : "rgb(255 255 255 / 22%)";
+                    ? "var(--sw-svg-edge-conch)"
+                    : "var(--sw-svg-edge)";
               const lblW = Math.max(48, e.label.length * 10 + 14);
               const shortcuts = getPlatformShortcuts(isMac);
 
@@ -331,7 +339,7 @@ export function OverlayGraphCanvas(props: OverlayGraphCanvasProps): React.ReactE
                         width: lblW,
                         height: 18,
                         rx: 4,
-                        fill: "#18181b",
+                        fill: "var(--sw-canvas)",
                       }),
                       React.createElement(
                         "text",
@@ -339,7 +347,7 @@ export function OverlayGraphCanvas(props: OverlayGraphCanvasProps): React.ReactE
                           x: 0,
                           y: 3.5,
                           textAnchor: "middle",
-                          fill: "#c6c6ce",
+                          fill: "var(--sw-body)",
                           fontSize: 10.5,
                         },
                         e.label,
@@ -369,16 +377,16 @@ export function OverlayGraphCanvas(props: OverlayGraphCanvasProps): React.ReactE
               const dimmed = Boolean(
                 !isMultiSelectMode && spotlight && !spotlight.activeNodes.has(n.id) && !isHovered,
               );
-              const accent = KIND_ACCENT_COLOR[n.nodeType] ?? "#a1a1aa";
+              const accent = KIND_ACCENT_COLOR[n.nodeType] ?? "var(--sw-muted)";
               const stroke = isPicked
-                ? "#b6baff"
+                ? "var(--sw-current)"
                 : isSelected
-                  ? "#f4f4f5"
+                  ? "var(--sw-text)"
                   : isCurrent
-                    ? "rgb(182 186 255 / 60%)"
+                    ? "var(--sw-svg-node-border-current)"
                     : isExt
-                      ? "rgb(107 214 176 / 45%)"
-                      : "rgb(255 255 255 / 14%)";
+                      ? "var(--sw-svg-node-border-ext)"
+                      : "var(--sw-svg-node-border)";
 
               const shortcuts = getPlatformShortcuts(isMac);
 
@@ -454,7 +462,7 @@ export function OverlayGraphCanvas(props: OverlayGraphCanvasProps): React.ReactE
                   y1: -n.h / 2 + 0.75,
                   x2: n.w / 2 - n.rx,
                   y2: -n.h / 2 + 0.75,
-                  stroke: "rgb(255 255 255 / 9%)",
+                  stroke: "var(--sw-svg-card-highlight)",
                   strokeWidth: 1,
                 }),
                 isCurrent || isExt || isCenter
@@ -482,7 +490,7 @@ export function OverlayGraphCanvas(props: OverlayGraphCanvasProps): React.ReactE
                         {
                           x: -n.w / 2 + 24,
                           y: 4,
-                          fill: "#f4f4f5",
+                          fill: "var(--sw-text)",
                           fontSize: 12,
                           fontWeight: 500,
                         },
@@ -497,7 +505,7 @@ export function OverlayGraphCanvas(props: OverlayGraphCanvasProps): React.ReactE
                         {
                           x: -n.w / 2 + 12,
                           y: -n.h / 2 + 17,
-                          fill: isCurrent || isExt ? accent : "#a1a1aa",
+                          fill: isCurrent || isExt ? accent : "var(--sw-muted)",
                           fontSize: 10.5,
                           fontWeight: isCurrent || isExt ? 600 : 500,
                         },
@@ -547,12 +555,12 @@ export function OverlayGraphCanvas(props: OverlayGraphCanvasProps): React.ReactE
                                 width: 16,
                                 height: 16,
                                 rx: 4.5,
-                                fill: isPicked ? "#5757c9" : "rgb(24 24 27 / 88%)",
+                                fill: isPicked ? "var(--sw-action)" : "var(--sw-svg-check-bg)",
                                 stroke: isPicked
-                                  ? "#b6baff"
+                                  ? "var(--sw-current)"
                                   : isSelected || isHovered
-                                    ? "#b6baff"
-                                    : "rgb(182 186 255 / 45%)",
+                                    ? "var(--sw-current)"
+                                    : "var(--sw-svg-check-border)",
                                 strokeWidth: isPicked ? 1.2 : 1.3,
                               }),
                               isPicked
@@ -568,7 +576,7 @@ export function OverlayGraphCanvas(props: OverlayGraphCanvasProps): React.ReactE
                                     className: "sw-node-check-ghost",
                                     d: "M-3.4 0.2 L-1 2.7 L3.6 -2.5",
                                     fill: "none",
-                                    stroke: "#b6baff",
+                                    stroke: "var(--sw-current)",
                                     strokeWidth: 1.5,
                                     strokeLinecap: "round",
                                     strokeLinejoin: "round",
@@ -581,7 +589,7 @@ export function OverlayGraphCanvas(props: OverlayGraphCanvasProps): React.ReactE
                         {
                           x: -n.w / 2 + 12,
                           y: -n.h / 2 + 36,
-                          fill: "#f4f4f5",
+                          fill: "var(--sw-text)",
                           fontSize: isCurrent ? 13 : 12.2,
                           fontWeight: 600,
                         },
@@ -592,7 +600,7 @@ export function OverlayGraphCanvas(props: OverlayGraphCanvasProps): React.ReactE
                         {
                           x: -n.w / 2 + 12,
                           y: -n.h / 2 + 51,
-                          fill: "#a1a1aa",
+                          fill: "var(--sw-muted)",
                           fontSize: 10.5,
                         },
                         clampVisualText(n.subtitle, Math.floor((n.w - 36) / 6.5)),
@@ -613,7 +621,7 @@ export function OverlayGraphCanvas(props: OverlayGraphCanvasProps): React.ReactE
                         width: 20,
                         height: 16,
                         rx: 4,
-                        fill: "rgb(255 255 255 / 10%)",
+                        fill: "var(--sw-svg-more-bg)",
                       }),
                       React.createElement(
                         "text",
@@ -621,7 +629,7 @@ export function OverlayGraphCanvas(props: OverlayGraphCanvasProps): React.ReactE
                           x: 0,
                           y: 3.5,
                           textAnchor: "middle",
-                          fill: "#e4e4e7",
+                          fill: "var(--sw-svg-more-text)",
                           fontSize: 11,
                           fontWeight: 600,
                         },

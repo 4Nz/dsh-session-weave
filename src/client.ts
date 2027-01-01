@@ -27,6 +27,7 @@ import {
   type BrandNames,
 } from "./client/platform.js";
 import { ensureWeaveStyles } from "./client/styles.js";
+import { installHostThemeSync } from "./client/theme.js";
 import {
   createOverlayController,
   WeaveOverlayModal,
@@ -143,10 +144,10 @@ const SIDEBAR_TAGS_STORAGE_KEY = "sw:showSidebarTags";
 const HOVER_SUMMARY_STORAGE_KEY = "sw:showHoverSummary";
 
 const ROW_TAG_DOT_COLOR: Record<string, string> = {
-  service: "#7bc9ef",
-  feature: "#c4a7ed",
-  concept: "#e7bd80",
-  agent: "#6bd6b0",
+  service: "var(--sw-service)",
+  feature: "var(--sw-feature)",
+  concept: "var(--sw-concept)",
+  agent: "var(--sw-agent)",
 };
 
 interface SidebarPrefsSnapshot {
@@ -1418,6 +1419,8 @@ function safeSlotInject(
 
 export function apply(ctx: ClientContextLike): void {
   ensureWeaveStyles();
+  const disposeThemeSync = installHostThemeSync();
+  ctx.effect?.(() => disposeThemeSync);
   const rpc = ctx.connection?.rpc;
   const hoverCache = createHoverMetaCache(rpc);
   const sidebarPrefs = createSidebarPrefsStore(rpc);

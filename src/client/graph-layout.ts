@@ -88,14 +88,14 @@ export const ENTITY_KIND_LABELS: Record<string, string> = {
 };
 
 export const KIND_ACCENT_COLOR: Record<string, string> = {
-  current: "#b6baff",
-  center: "#c6c6ce",
-  agent: "#6bd6b0",
-  agent_hub: "#6bd6b0",
-  service: "#7bc9ef",
-  feature: "#c4a7ed",
-  concept: "#e7bd80",
-  session: "#a1a1aa",
+  current: "var(--sw-current)",
+  center: "var(--sw-body)",
+  agent: "var(--sw-agent)",
+  agent_hub: "var(--sw-agent)",
+  service: "var(--sw-service)",
+  feature: "var(--sw-feature)",
+  concept: "var(--sw-concept)",
+  session: "var(--sw-muted)",
 };
 
 export function clampVisualText(text: string, maxUnits: number): string {
