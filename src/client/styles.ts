@@ -1,14 +1,105 @@
 export const WEAVE_STYLE_ID = "dsh-session-weave-styles";
 
+const WEAVE_SCOPE_SELECTOR =
+  ":where(.sw-backdrop, .sw-page-shell, .sw-settings, .sw-hover-box, .sw-icon-btn, .sw-row-action-btn, .sw-row-tags-below, .sw-vopt-group, .sw-ctx-weave-section, .sw-composer-refs, .sw-tag-popover)";
+
+const LIGHT_THEME_VARS = `
+  --sw-canvas: #f5f5f7;
+  --sw-panel: #ffffff;
+  --sw-raised: #f4f4f6;
+  --sw-hover: #eaecef;
+  --sw-selected: #e2e5ea;
+  --sw-seg-active-bg: #ffffff;
+  --sw-seg-active-shadow: 0 1px 2px rgb(15 23 42 / 10%), 0 0 0 0.5px rgb(15 23 42 / 6%);
+  --sw-line: rgb(15 23 42 / 9%);
+  --sw-rim: rgb(15 23 42 / 16%);
+  --sw-line-strong: rgb(15 23 42 / 26%);
+  --sw-text: #18181b;
+  --sw-body: #3f3f46;
+  --sw-muted: #6b7280;
+  --sw-action: #4f46e5;
+  --sw-action-hover: #4338ca;
+  --sw-focus: #4f46e5;
+  --sw-current: #4f46e5;
+  --sw-current-tint: rgb(79 70 229 / 7%);
+  --sw-current-tint-strong: rgb(79 70 229 / 12%);
+  --sw-current-border: rgb(79 70 229 / 22%);
+  --sw-current-border-strong: rgb(79 70 229 / 36%);
+  --sw-agent: #0f9d74;
+  --sw-service: #0284c7;
+  --sw-service-border: rgb(2 132 199 / 42%);
+  --sw-feature: #7c3aed;
+  --sw-concept: #c27803;
+  --sw-success: #15803d;
+  --sw-success-border: rgb(21 128 61 / 32%);
+  --sw-warning: #b45309;
+  --sw-warning-border: rgb(180 83 9 / 32%);
+  --sw-danger: #dc2626;
+  --sw-danger-hover: #b91c1c;
+  --sw-danger-tint: rgb(220 38 38 / 10%);
+  --sw-danger-border: rgb(220 38 38 / 32%);
+  --sw-star: #ca8a04;
+  --sw-star-border: rgb(202 138 4 / 42%);
+  --sw-star-bg: rgb(202 138 4 / 10%);
+  --sw-tint-subtle: rgb(15 23 42 / 2%);
+  --sw-tint-fold: rgb(15 23 42 / 3.5%);
+  --sw-row-tag-bg: rgb(15 23 42 / 5%);
+  --sw-row-tag-border: rgb(15 23 42 / 10%);
+  --sw-row-tag-text: #52525b;
+  --sw-row-tag-hover-bg: rgb(15 23 42 / 10%);
+  --sw-row-tag-hover-border: rgb(15 23 42 / 18%);
+  --sw-ref-bg: rgb(15 23 42 / 3.5%);
+  --sw-ref-hover-bg: rgb(15 23 42 / 6.5%);
+  --sw-ref-head-bg: rgb(15 23 42 / 5%);
+  --sw-ref-mode-bg: rgb(15 23 42 / 6%);
+  --sw-ref-mode-hover-bg: rgb(15 23 42 / 12%);
+  --sw-ref-x-bg: #ffffff;
+  --sw-ref-x-hover-bg: #f4f4f6;
+  --sw-ref-x-border: rgb(15 23 42 / 18%);
+  --sw-ref-x-hover-border: rgb(15 23 42 / 30%);
+  --sw-ref-x-shadow: 0 2px 6px rgb(15 23 42 / 16%);
+  --sw-backdrop-bg: rgb(15 23 42 / 28%);
+  --sw-swipe-bg: rgb(255 255 255 / 94%);
+  --sw-swipe-shadow: 0 8px 22px rgb(15 23 42 / 14%);
+  --sw-ctx-bg: #ffffff;
+  --sw-ctx-shadow: 0 12px 32px rgb(15 23 42 / 14%), 0 1px 3px rgb(15 23 42 / 8%);
+  --sw-popover-shadow: 0 14px 36px rgb(15 23 42 / 16%);
+  --sw-toggle-bg: #d4d4d8;
+  --sw-toggle-on-bg: #0f9d74;
+  --sw-toggle-on-border: #0d8a66;
+  --sw-toggle-knob: #ffffff;
+  --sw-toggle-knob-shadow: 0 1px 2px rgb(15 23 42 / 24%);
+  --sw-shadow: 0 18px 48px rgb(15 23 42 / 16%);
+  --sw-lift: 0 3px 10px rgb(15 23 42 / 10%);
+  --sw-svg-card-top: #ffffff;
+  --sw-svg-card-bottom: #f8f9fb;
+  --sw-svg-card-highlight: rgb(255 255 255 / 80%);
+  --sw-svg-shadow-color: #0f172a;
+  --sw-svg-shadow-opacity: 0.12;
+  --sw-svg-edge: rgb(15 23 42 / 22%);
+  --sw-svg-edge-conch: rgb(15 157 116 / 45%);
+  --sw-svg-node-border: rgb(15 23 42 / 14%);
+  --sw-svg-node-border-current: rgb(79 70 229 / 55%);
+  --sw-svg-node-border-ext: rgb(15 157 116 / 45%);
+  --sw-svg-check-bg: rgb(255 255 255 / 94%);
+  --sw-svg-check-border: rgb(79 70 229 / 40%);
+  --sw-svg-more-bg: rgb(15 23 42 / 7%);
+  --sw-svg-more-text: #3f3f46;
+  color-scheme: light;
+`;
+
 export const WEAVE_CSS = `
-:where(.sw-backdrop, .sw-page-shell, .sw-settings, .sw-hover-box, .sw-icon-btn, .sw-row-action-btn, .sw-row-tags-below, .sw-vopt-group, .sw-ctx-weave-section, .sw-composer-refs, .sw-tag-popover) {
+${WEAVE_SCOPE_SELECTOR} {
   --sw-canvas: #18181b;
   --sw-panel: #1e1e22;
   --sw-raised: #26262c;
   --sw-hover: #303037;
   --sw-selected: #393940;
+  --sw-seg-active-bg: var(--sw-selected);
+  --sw-seg-active-shadow: inset 0 1px rgb(255 255 255 / 9%), 0 1px 2px rgb(0 0 0 / 22%);
   --sw-line: rgb(255 255 255 / 9%);
   --sw-rim: rgb(255 255 255 / 16%);
+  --sw-line-strong: rgb(255 255 255 / 24%);
   --sw-text: #f4f4f5;
   --sw-body: #c6c6ce;
   --sw-muted: #a1a1aa;
@@ -16,13 +107,54 @@ export const WEAVE_CSS = `
   --sw-action-hover: #6464d5;
   --sw-focus: #aaaaff;
   --sw-current: #b6baff;
+  --sw-current-tint: rgb(182 186 255 / 7%);
+  --sw-current-tint-strong: rgb(182 186 255 / 14%);
+  --sw-current-border: rgb(182 186 255 / 16%);
+  --sw-current-border-strong: rgb(182 186 255 / 34%);
   --sw-agent: #6bd6b0;
   --sw-service: #7bc9ef;
+  --sw-service-border: rgb(123 201 239 / 45%);
   --sw-feature: #c4a7ed;
   --sw-concept: #e7bd80;
   --sw-success: #89d6a5;
+  --sw-success-border: rgb(137 214 165 / 35%);
   --sw-warning: #f0c474;
+  --sw-warning-border: rgb(240 196 116 / 35%);
   --sw-danger: #ff969c;
+  --sw-danger-hover: #ffb3b7;
+  --sw-danger-tint: rgb(255 150 156 / 12%);
+  --sw-danger-border: rgb(255 150 156 / 38%);
+  --sw-star: #e3b341;
+  --sw-star-border: rgb(227 179 65 / 45%);
+  --sw-star-bg: rgb(227 179 65 / 10%);
+  --sw-tint-subtle: rgb(255 255 255 / 1.5%);
+  --sw-tint-fold: rgb(255 255 255 / 3%);
+  --sw-row-tag-bg: rgb(255 255 255 / 5.5%);
+  --sw-row-tag-border: rgb(255 255 255 / 9%);
+  --sw-row-tag-text: #a4a4ae;
+  --sw-row-tag-hover-bg: rgb(255 255 255 / 13%);
+  --sw-row-tag-hover-border: rgb(255 255 255 / 20%);
+  --sw-ref-bg: rgb(255 255 255 / 4.5%);
+  --sw-ref-hover-bg: rgb(255 255 255 / 7.5%);
+  --sw-ref-head-bg: rgb(0 0 0 / 28%);
+  --sw-ref-mode-bg: rgb(255 255 255 / 6%);
+  --sw-ref-mode-hover-bg: rgb(255 255 255 / 14%);
+  --sw-ref-x-bg: #1a1a1f;
+  --sw-ref-x-hover-bg: #2e2e36;
+  --sw-ref-x-border: rgb(255 255 255 / 22%);
+  --sw-ref-x-hover-border: rgb(255 255 255 / 38%);
+  --sw-ref-x-shadow: 0 2px 6px rgb(0 0 0 / 48%);
+  --sw-backdrop-bg: rgb(0 0 0 / 54%);
+  --sw-swipe-bg: rgb(30 30 34 / 92%);
+  --sw-swipe-shadow: 0 8px 22px rgb(0 0 0 / 45%);
+  --sw-ctx-bg: #232329;
+  --sw-ctx-shadow: 0 14px 36px rgb(0 0 0 / 56%), inset 0 1px rgb(255 255 255 / 7%);
+  --sw-popover-shadow: 0 14px 36px rgb(0 0 0 / 54%);
+  --sw-toggle-bg: var(--sw-raised);
+  --sw-toggle-on-bg: rgb(107 214 176 / 28%);
+  --sw-toggle-on-border: rgb(107 214 176 / 65%);
+  --sw-toggle-knob: var(--sw-text);
+  --sw-toggle-knob-shadow: none;
   --sw-r-control: 6px;
   --sw-r-card: 10px;
   --sw-r-window: 14px;
@@ -30,8 +162,30 @@ export const WEAVE_CSS = `
   --sw-shadow: 0 18px 56px rgb(0 0 0 / 48%);
   --sw-lift: 0 3px 10px rgb(0 0 0 / 24%);
   --sw-ease: 140ms cubic-bezier(.2, .7, .2, 1);
+  --sw-svg-card-top: #303037;
+  --sw-svg-card-bottom: #24242a;
+  --sw-svg-card-highlight: rgb(255 255 255 / 9%);
+  --sw-svg-shadow-color: #000000;
+  --sw-svg-shadow-opacity: 0.32;
+  --sw-svg-edge: rgb(255 255 255 / 22%);
+  --sw-svg-edge-conch: rgb(107 214 176 / 45%);
+  --sw-svg-node-border: rgb(255 255 255 / 14%);
+  --sw-svg-node-border-current: rgb(182 186 255 / 60%);
+  --sw-svg-node-border-ext: rgb(107 214 176 / 45%);
+  --sw-svg-check-bg: rgb(24 24 27 / 88%);
+  --sw-svg-check-border: rgb(182 186 255 / 45%);
+  --sw-svg-more-bg: rgb(255 255 255 / 10%);
+  --sw-svg-more-text: #e4e4e7;
   color-scheme: dark;
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+}
+:root[data-sw-theme="light"] ${WEAVE_SCOPE_SELECTOR} {
+${LIGHT_THEME_VARS}
+}
+@media (prefers-color-scheme: light) {
+  :root:not([data-sw-theme="dark"]) ${WEAVE_SCOPE_SELECTOR} {
+${LIGHT_THEME_VARS}
+  }
 }
 :where(.sw-backdrop, .sw-settings) :is(button, input, select) {
   font-family: inherit;
@@ -92,8 +246,8 @@ export const WEAVE_CSS = `
   box-sizing: border-box;
   padding: 5px 7px;
   border-radius: var(--sw-r-control);
-  background: rgb(182 186 255 / 7%);
-  border: 1px solid rgb(182 186 255 / 16%);
+  background: var(--sw-current-tint);
+  border: 1px solid var(--sw-current-border);
   font-size: 11.5px;
   line-height: 1.5;
   color: var(--sw-text);
@@ -144,7 +298,7 @@ export const WEAVE_CSS = `
 }
 .sw-link-chip:hover {
   background: var(--sw-hover);
-  border-color: rgb(123 201 239 / 45%);
+  border-color: var(--sw-service-border);
   color: var(--sw-text);
 }
 .sw-chip-k {
@@ -166,8 +320,8 @@ export const WEAVE_CSS = `
   margin-top: 4px;
   padding: 6px 8px;
   border-radius: var(--sw-r-control);
-  background: rgb(182 186 255 / 7%);
-  border: 1px solid rgb(182 186 255 / 16%);
+  background: var(--sw-current-tint);
+  border: 1px solid var(--sw-current-border);
   font-size: 12px;
   line-height: 1.5;
   color: var(--sw-text);
@@ -284,9 +438,9 @@ export const WEAVE_CSS = `
   max-width: 108px;
   padding: 0 6px;
   border-radius: 4px;
-  border: 1px solid rgb(255 255 255 / 9%);
-  background: rgb(255 255 255 / 5.5%);
-  color: #a4a4ae;
+  border: 1px solid var(--sw-row-tag-border);
+  background: var(--sw-row-tag-bg);
+  color: var(--sw-row-tag-text);
   font-size: 10.5px;
   line-height: 16px;
   white-space: nowrap;
@@ -297,9 +451,9 @@ export const WEAVE_CSS = `
   transition: background var(--sw-ease), color var(--sw-ease), border-color var(--sw-ease);
 }
 .sw-row-tag:hover {
-  background: rgb(255 255 255 / 13%);
-  border-color: rgb(255 255 255 / 20%);
-  color: #f4f4f5;
+  background: var(--sw-row-tag-hover-bg);
+  border-color: var(--sw-row-tag-hover-border);
+  color: var(--sw-text);
 }
 .sw-row-tag-text {
   overflow: hidden;
@@ -312,6 +466,16 @@ export const WEAVE_CSS = `
   outline: 1.5px solid rgb(170 170 255 / 62%);
   outline-offset: -1px;
   background-color: rgb(170 170 255 / 10%) !important;
+}
+:root[data-sw-theme="light"] [data-row-key^="session:"].sw-row-tag-editing {
+  outline: 1.5px solid rgb(79 70 229 / 52%);
+  background-color: rgb(79 70 229 / 8%) !important;
+}
+@media (prefers-color-scheme: light) {
+  :root:not([data-sw-theme="dark"]) [data-row-key^="session:"].sw-row-tag-editing {
+    outline: 1.5px solid rgb(79 70 229 / 52%);
+    background-color: rgb(79 70 229 / 8%) !important;
+  }
 }
 .sw-tag-popover-mask {
   position: fixed;
@@ -326,7 +490,7 @@ export const WEAVE_CSS = `
   border-radius: 10px;
   background: var(--sw-panel);
   border: 1px solid var(--sw-rim);
-  box-shadow: 0 14px 36px rgb(0 0 0 / 54%);
+  box-shadow: var(--sw-popover-shadow);
   padding: 10px 12px 12px;
   color: var(--sw-text);
   display: flex;
@@ -403,7 +567,7 @@ export const WEAVE_CSS = `
   height: 21px;
   padding: 0 7px;
   border-radius: 5px;
-  border: 1px dashed rgb(255 255 255 / 14%);
+  border: 1px dashed var(--sw-rim);
   background: transparent;
   color: var(--sw-muted);
   font-size: 11px;
@@ -452,7 +616,7 @@ export const WEAVE_CSS = `
   padding: 6px 8px;
 }
 .sw-vopt-sep {
-  background: var(--dsw-alias-border-l2, rgb(255 255 255 / 10%));
+  background: var(--dsw-alias-border-l2, var(--sw-line));
   height: 0.5px;
   margin: 3px 8px;
 }
@@ -461,7 +625,7 @@ export const WEAVE_CSS = `
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  color: var(--dsw-alias-label-tertiary, #8e8e96);
+  color: var(--dsw-alias-label-tertiary, var(--sw-muted));
   padding: 3px 8px;
   font-size: 11px;
   line-height: 15px;
@@ -472,15 +636,15 @@ export const WEAVE_CSS = `
   line-height: 14px;
   padding: 0 4px;
   border-radius: 3px;
-  color: var(--sw-current, #b6baff);
-  background: rgb(182 186 255 / 12%);
+  color: var(--sw-current);
+  background: var(--sw-current-tint-strong);
 }
 .sw-vopt-item {
   width: 100%;
   min-height: var(--dsh-menu-row-height, 30px);
   border-radius: var(--dsw-radius-md, 6px);
   cursor: pointer;
-  color: var(--dsw-alias-label-primary, #f4f4f5);
+  color: var(--dsw-alias-label-primary, var(--sw-text));
   text-align: left;
   background: transparent;
   border: none;
@@ -494,12 +658,12 @@ export const WEAVE_CSS = `
   box-sizing: border-box;
 }
 .sw-vopt-item:hover {
-  background: var(--dsw-alias-interactive-bg-hover, rgb(255 255 255 / 8%));
+  background: var(--dsw-alias-interactive-bg-hover, var(--sw-hover));
 }
 .sw-vopt-icon {
   width: 14px;
   height: 14px;
-  color: var(--dsw-alias-menu-icon, #a1a1aa);
+  color: var(--dsw-alias-menu-icon, var(--sw-muted));
   flex: none;
   display: inline-flex;
   align-items: center;
@@ -515,7 +679,7 @@ export const WEAVE_CSS = `
 .sw-vopt-check {
   width: 14px;
   height: 14px;
-  color: var(--dsw-alias-label-primary, #f4f4f5);
+  color: var(--dsw-alias-label-primary, var(--sw-text));
   flex: none;
   display: inline-flex;
   align-items: center;
@@ -531,8 +695,8 @@ export const WEAVE_CSS = `
   font-size: 10px;
   font-weight: 500;
   color: var(--sw-current);
-  background: rgb(182 186 255 / 12%);
-  border: 1px solid rgb(182 186 255 / 24%);
+  background: var(--sw-current-tint-strong);
+  border: 1px solid var(--sw-current-border);
 }
 
 /* 宿主轻量入口按钮（对齐输入区左右原生 28×28 / 16px 纯图标按钮） */
@@ -556,7 +720,7 @@ export const WEAVE_CSS = `
   color: var(--dsw-alias-label-primary, var(--sw-text));
 }
 
-/* 输入框左上方已选会话引用卡片区（参考原生附件卡片：圆角暗卡 + 右上角圆形 × + 底部细分割线） */
+/* 输入框左上方已选会话引用卡片区（参考原生附件卡片：圆角卡片 + 右上角圆形 × + 底部细分割线） */
 .sw-composer-refs {
   order: -1;
   display: flex;
@@ -565,7 +729,7 @@ export const WEAVE_CSS = `
   gap: 10px;
   padding: 6px 12px 11px;
   margin: 0 0 -2px;
-  border-bottom: 1px solid var(--dsw-alias-border-l2, rgb(255 255 255 / 9%));
+  border-bottom: 1px solid var(--dsw-alias-border-l2, var(--sw-line));
   box-sizing: border-box;
 }
 .sw-ref-card {
@@ -573,16 +737,16 @@ export const WEAVE_CSS = `
   width: 138px;
   height: 58px;
   border-radius: 10px;
-  background: rgb(255 255 255 / 4.5%);
-  border: 1px solid var(--dsw-alias-border-l2, rgb(255 255 255 / 12%));
+  background: var(--sw-ref-bg);
+  border: 1px solid var(--dsw-alias-border-l2, var(--sw-rim));
   box-sizing: border-box;
   flex: none;
   cursor: pointer;
   transition: border-color var(--sw-ease), background var(--sw-ease);
 }
 .sw-ref-card:hover {
-  background: rgb(255 255 255 / 7.5%);
-  border-color: rgb(255 255 255 / 22%);
+  background: var(--sw-ref-hover-bg);
+  border-color: var(--sw-line-strong);
 }
 .sw-ref-card-inner {
   width: 100%;
@@ -595,8 +759,8 @@ export const WEAVE_CSS = `
 .sw-ref-card-head {
   height: 20px;
   padding: 0 16px 0 7px;
-  background: rgb(0 0 0 / 28%);
-  border-bottom: 1px solid rgb(255 255 255 / 6%);
+  background: var(--sw-ref-head-bg);
+  border-bottom: 1px solid var(--sw-line);
   display: flex;
   align-items: center;
   gap: 4px;
@@ -618,8 +782,8 @@ export const WEAVE_CSS = `
   height: 14px;
   padding: 0 4px;
   border-radius: 3px;
-  border: 1px solid rgb(255 255 255 / 12%);
-  background: rgb(255 255 255 / 6%);
+  border: 1px solid var(--sw-rim);
+  background: var(--sw-ref-mode-bg);
   color: var(--sw-muted);
   font-size: 9px;
   line-height: 12px;
@@ -627,13 +791,13 @@ export const WEAVE_CSS = `
   transition: background var(--sw-ease), color var(--sw-ease), border-color var(--sw-ease);
 }
 .sw-ref-card-mode:hover {
-  background: rgb(255 255 255 / 14%);
+  background: var(--sw-ref-mode-hover-bg);
   color: var(--sw-text);
 }
 .sw-ref-card-mode-full {
   color: var(--sw-current);
-  background: rgb(182 186 255 / 14%);
-  border-color: rgb(182 186 255 / 32%);
+  background: var(--sw-current-tint-strong);
+  border-color: var(--sw-current-border-strong);
 }
 .sw-ref-card-body {
   flex: 1;
@@ -655,20 +819,20 @@ export const WEAVE_CSS = `
   width: 20px;
   height: 20px;
   border-radius: 50%;
-  border: 1px solid rgb(255 255 255 / 22%);
-  background: #1a1a1f;
-  color: #f4f4f5;
+  border: 1px solid var(--sw-ref-x-border);
+  background: var(--sw-ref-x-bg);
+  color: var(--sw-text);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   padding: 0;
   cursor: pointer;
-  box-shadow: 0 2px 6px rgb(0 0 0 / 48%);
+  box-shadow: var(--sw-ref-x-shadow);
   transition: background var(--sw-ease), border-color var(--sw-ease), transform var(--sw-ease);
 }
 .sw-ref-card-x:hover {
-  background: #2e2e36;
-  border-color: rgb(255 255 255 / 38%);
+  background: var(--sw-ref-x-hover-bg);
+  border-color: var(--sw-ref-x-hover-border);
   transform: scale(1.06);
 }
 
@@ -677,7 +841,7 @@ export const WEAVE_CSS = `
   position: fixed;
   inset: 0;
   z-index: 9990;
-  background: rgb(0 0 0 / 54%);
+  background: var(--sw-backdrop-bg);
   backdrop-filter: blur(4px);
   display: flex;
   align-items: center;
@@ -816,10 +980,10 @@ export const WEAVE_CSS = `
   cursor: not-allowed;
 }
 .sw-seg button:is([aria-selected="true"], [aria-pressed="true"]) {
-  background: var(--sw-selected);
+  background: var(--sw-seg-active-bg);
   color: var(--sw-text);
   font-weight: 500;
-  box-shadow: inset 0 1px rgb(255 255 255 / 9%), 0 1px 2px rgb(0 0 0 / 22%);
+  box-shadow: var(--sw-seg-active-shadow);
 }
 .sw-seg-sm {
   height: 26px;
@@ -837,7 +1001,7 @@ export const WEAVE_CSS = `
   gap: 6px;
   padding: 8px 16px;
   border-bottom: 1px solid var(--sw-line);
-  background: rgb(255 255 255 / 1%);
+  background: var(--sw-tint-subtle);
 }
 .sw-filter-level {
   display: grid;
@@ -907,8 +1071,8 @@ export const WEAVE_CSS = `
   border: 1px solid var(--sw-line);
 }
 .sw-entity-custom {
-  border-color: rgb(182 186 255 / 34%);
-  background: rgb(182 186 255 / 7%);
+  border-color: var(--sw-current-border-strong);
+  background: var(--sw-current-tint);
 }
 .sw-entity-custom .sw-entity-hash {
   color: var(--sw-current);
@@ -1001,7 +1165,7 @@ export const WEAVE_CSS = `
   border-bottom: 1px solid var(--sw-line);
   font-size: 11.5px;
   color: var(--sw-muted);
-  background: rgb(255 255 255 / 1.5%);
+  background: var(--sw-tint-subtle);
 }
 .sw-stage-left {
   display: flex;
@@ -1066,12 +1230,12 @@ export const WEAVE_CSS = `
   pointer-events: none;
   padding: 5px 11px;
   border-radius: 999px;
-  background: rgb(30 30 34 / 92%);
+  background: var(--sw-swipe-bg);
   border: 1px solid var(--sw-rim);
   color: var(--sw-text);
   font-size: 11.5px;
   font-weight: 500;
-  box-shadow: 0 8px 22px rgb(0 0 0 / 45%);
+  box-shadow: var(--sw-swipe-shadow);
   backdrop-filter: blur(8px);
   transition: opacity 70ms linear;
 }
@@ -1109,7 +1273,7 @@ export const WEAVE_CSS = `
   opacity: 0.92;
 }
 .sw-node-check-btn:hover .sw-node-check-box {
-  stroke: #b6baff;
+  stroke: var(--sw-current);
 }
 .sw-graph-svg {
   width: 100%;
@@ -1125,7 +1289,7 @@ export const WEAVE_CSS = `
   flex: none;
   padding: 0 12px;
   border-top: 1px solid var(--sw-line);
-  background: rgb(255 255 255 / 2.2%);
+  background: var(--sw-tint-subtle);
   font-size: 11px;
   color: var(--sw-muted);
   white-space: nowrap;
@@ -1154,7 +1318,7 @@ export const WEAVE_CSS = `
   border-top: 1px solid var(--sw-line);
   font-size: 11px;
   color: var(--sw-muted);
-  background: rgb(255 255 255 / 1.5%);
+  background: var(--sw-tint-subtle);
 }
 .sw-legend-items {
   display: flex;
@@ -1407,15 +1571,15 @@ export const WEAVE_CSS = `
   height: 22px;
   border-radius: 999px;
   border: 1px solid var(--sw-rim);
-  background: var(--sw-raised);
+  background: var(--sw-toggle-bg);
   cursor: pointer;
   padding: 2px;
   flex-shrink: 0;
   transition: background var(--sw-ease), border-color var(--sw-ease);
 }
 .sw-toggle[aria-checked="true"] {
-  background: rgb(107 214 176 / 28%);
-  border-color: rgb(107 214 176 / 65%);
+  background: var(--sw-toggle-on-bg);
+  border-color: var(--sw-toggle-on-border);
 }
 .sw-toggle:disabled {
   opacity: 0.45;
@@ -1425,7 +1589,8 @@ export const WEAVE_CSS = `
   width: 16px;
   height: 16px;
   border-radius: 50%;
-  background: var(--sw-text);
+  background: var(--sw-toggle-knob);
+  box-shadow: var(--sw-toggle-knob-shadow);
   transform: translateX(0);
   transition: transform var(--sw-ease);
 }
@@ -1489,19 +1654,19 @@ export const WEAVE_CSS = `
   color: var(--sw-body);
 }
 .sw-notice[data-tone="success"] {
-  border-color: rgb(137 214 165 / 35%);
+  border-color: var(--sw-success-border);
   color: var(--sw-success);
 }
 .sw-notice[data-tone="warning"] {
-  border-color: rgb(240 196 116 / 35%);
+  border-color: var(--sw-warning-border);
   color: var(--sw-warning);
 }
 .sw-notice[data-tone="danger"] {
-  border-color: rgb(255 150 156 / 38%);
+  border-color: var(--sw-danger-border);
   color: var(--sw-danger);
 }
 
-/* 节点右键上下文菜单（原生暗色磨砂风格） */
+/* 节点右键上下文菜单 */
 .sw-ctx-menu {
   position: absolute;
   z-index: 60;
@@ -1509,9 +1674,9 @@ export const WEAVE_CSS = `
   max-width: 264px;
   padding: 5px;
   border-radius: 9px;
-  background: #232329;
+  background: var(--sw-ctx-bg);
   border: 1px solid var(--sw-rim);
-  box-shadow: 0 14px 36px rgb(0 0 0 / 56%), inset 0 1px rgb(255 255 255 / 7%);
+  box-shadow: var(--sw-ctx-shadow);
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -1571,8 +1736,8 @@ export const WEAVE_CSS = `
   color: var(--sw-danger);
 }
 .sw-ctx-item-danger:hover:not(:disabled) {
-  background: rgb(255 150 156 / 12%);
-  color: #ffb3b7;
+  background: var(--sw-danger-tint);
+  color: var(--sw-danger-hover);
 }
 .sw-ctx-hint {
   font-size: 11px;
@@ -1612,11 +1777,11 @@ export const WEAVE_CSS = `
   color: var(--sw-text);
 }
 .sw-footer-star svg {
-  color: #e3b341;
+  color: var(--sw-star);
 }
 .sw-footer-star:hover {
-  border-color: rgb(227 179 65 / 45%);
-  background: rgb(227 179 65 / 10%);
+  border-color: var(--sw-star-border);
+  background: var(--sw-star-bg);
 }
 /* 会话清理与原生设置页布局（单层 Tab + 左文案右控件 Row + 轻折叠区，零嵌套双边框） */
 .sw-set-header {
@@ -1751,7 +1916,7 @@ export const WEAVE_CSS = `
 }
 .sw-set-fold {
   border-radius: var(--sw-r-card);
-  background: rgb(255 255 255 / 3%);
+  background: var(--sw-tint-fold);
   padding: 0 14px;
 }
 .sw-set-fold-head {
