@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.3.0
+
+### Added
+- **Auto Light/Dark Theme Adaptation** (#3):
+  - Automatically detects and tracks DSH host light/dark appearance via host theme attributes, classes, computed background luminance, and `prefers-color-scheme`, switching graph canvas, overlay modal, hover cards, settings panel, and badges seamlessly.
+- **Workspace Running-Session Indicator & Hover Overview** (#4):
+  - Shows a live running-session count pill on sidebar workspace rows (aggregating active main sessions and running subagents across workspaces and ungrouped sessions).
+  - Enriches workspace hover cards with an overview of currently running sessions, and adds a `showWorkspaceRunning` toggle in both the sidebar view-options menu and Settings.
+- **LLM Auto-Tagging & Expanded Rule Extractor** (#5):
+  - Extracts 1–3 high-signal tags (`service` / `feature` / `concept`) during the existing idle/manual AI summarization call with zero extra requests, preferring existing workspace/global top entity vocabulary while filtering generic stopwords, external agent names, and paths/URLs.
+  - Persists LLM tags under `provenance = 'llm'` without overwriting manual/rule tags or resurrecting user-suppressed tags.
+  - Expanded zero-cost curated entity rules with strict word boundaries (including Pull Request, WorkBuddy, ComfyUI, DingTalk, Feishu, WeCom, Bilibili, TypeScript, React, Vue, Next.js, Electron, Node.js, Python, Rust, Go, Graph DB, and more).
+
+### Fixed
+- **Sidebar Auto-Tag Refresh** (#5):
+  - Subscribes to `ctx.sessions.list` so newly created sessions, finished turns (`running: true -> false`), title updates, and idle updates automatically trigger a debounced `hoverCache` refresh instead of keeping empty/`null` cache entries stuck until restart.
+  - Added a 60s visible-tab fallback sweep (`refreshStaleMissing`) with a 5x cooldown for already-summarized tagless sessions to surface background LLM tags and Conch updates automatically.
+- **Dark HoverCard Contrast** (#4): Improved dark-theme hover card readability and contrast against host surfaces.
+
 ## 0.2.0
 
 ### Added
