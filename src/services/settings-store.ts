@@ -62,6 +62,7 @@ export interface WeaveSettings {
   llmSweepIntervalMin: number;
   showSidebarTags: boolean;
   showHoverSummary: boolean;
+  showWorkspaceRunning: boolean;
   customKeywords: string[];
   optOutWorkspaces: string[];
   defaultMaxHops: 1 | 2;
@@ -78,6 +79,7 @@ export const DEFAULT_WEAVE_SETTINGS: WeaveSettings = {
   llmSweepIntervalMin: 15,
   showSidebarTags: true,
   showHoverSummary: true,
+  showWorkspaceRunning: true,
   customKeywords: [],
   optOutWorkspaces: [],
   defaultMaxHops: 1,
@@ -259,6 +261,10 @@ export function normalizeWeaveSettings(
       typeof r.showSidebarTags === "boolean" ? r.showSidebarTags : base.showSidebarTags,
     showHoverSummary:
       typeof r.showHoverSummary === "boolean" ? r.showHoverSummary : base.showHoverSummary,
+    showWorkspaceRunning:
+      typeof r.showWorkspaceRunning === "boolean"
+        ? r.showWorkspaceRunning
+        : base.showWorkspaceRunning,
     customKeywords:
       r.customKeywords !== undefined
         ? sanitizeStringList(r.customKeywords, 48, 80)
