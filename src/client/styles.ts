@@ -1,7 +1,7 @@
 export const WEAVE_STYLE_ID = "dsh-session-weave-styles";
 
 const WEAVE_SCOPE_SELECTOR =
-  ":where(.sw-backdrop, .sw-page-shell, .sw-settings, .sw-hover-box, .sw-icon-btn, .sw-row-action-btn, .sw-row-tags-below, .sw-vopt-group, .sw-ctx-weave-section, .sw-composer-refs, .sw-tag-popover)";
+  ":where(.sw-backdrop, .sw-page-shell, .sw-settings, .sw-icon-btn, .sw-row-action-btn, .sw-row-tags-below, .sw-ws-running-pill, .sw-vopt-group, .sw-ctx-weave-section, .sw-composer-refs, .sw-tag-popover)";
 
 const LIGHT_THEME_VARS = `
   --sw-canvas: #f5f5f7;
@@ -204,8 +204,28 @@ ${LIGHT_THEME_VARS}
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
-/* 左侧悬停卡片（严格贴合宿主外框宽度，完整展示 AI 摘要与结论，不向右溢出） */
+/* 左侧悬停卡片（宿主 HoverCard 在浅/深色主题下均为深色反色浮层，独立锁定高对比深底亮色变量） */
 .sw-hover-box {
+  --sw-text: #f4f4f5;
+  --sw-body: #e4e4e7;
+  --sw-muted: #b4b4be;
+  --sw-line: rgb(255 255 255 / 14%);
+  --sw-rim: rgb(255 255 255 / 24%);
+  --sw-raised: rgb(255 255 255 / 9%);
+  --sw-hover: rgb(255 255 255 / 16%);
+  --sw-current: #7dd3fc;
+  --sw-current-tint: rgb(125 211 252 / 11%);
+  --sw-current-tint-strong: rgb(125 211 252 / 18%);
+  --sw-current-border: rgb(125 211 252 / 34%);
+  --sw-agent: #6ee7b7;
+  --sw-service: #7dd3fc;
+  --sw-feature: #d8b4fe;
+  --sw-concept: #fcd34d;
+  --sw-r-control: 6px;
+  --sw-ease: 140ms cubic-bezier(.2, .7, .2, 1);
+  color-scheme: dark;
+  color: var(--sw-body);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
   margin-top: 8px;
   padding-top: 8px;
   border-top: 1px solid var(--sw-line);
@@ -2081,9 +2101,118 @@ ${LIGHT_THEME_VARS}
     margin-left: auto;
   }
 }
+@keyframes sw-ws-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* 工作区行尾运行中胶囊（方案 A：旋转微圆环 + 运行数量，Hover / 菜单展开时自动让位给原生操作按钮） */
+.sw-ws-running-pill {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 19px;
+  padding: 0 6px;
+  margin-left: 4px;
+  border-radius: 999px;
+  background: var(--sw-current-tint-strong);
+  border: 1px solid var(--sw-current-border);
+  color: var(--sw-current);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+  user-select: none;
+}
+.sw-ws-spinner {
+  flex: none;
+  display: block;
+  animation: sw-ws-spin 1.05s linear infinite;
+}
+@media (hover: hover) {
+  [data-row-key^="workspace:"]:hover .sw-ws-running-pill {
+    display: none;
+  }
+}
+[data-row-key^="workspace:"][class*="menuOpen"] .sw-ws-running-pill {
+  display: none;
+}
+
+/* 工作区右侧 HoverCard 内嵌「正在运行会话概览」（宿主 HoverCard 在浅/深色主题下均为深色反色浮层，显式使用高对比亮色） */
+.sw-ws-hover-running {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid rgb(255 255 255 / 14%);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-width: 260px;
+  min-width: 0;
+  color: #f4f4f5;
+  color-scheme: dark;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+}
+.sw-ws-hover-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 16px;
+  color: #7dd3fc;
+}
+.sw-ws-hover-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.sw-ws-hover-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 17px;
+  color: #e4e4e7;
+}
+.sw-ws-hover-dot {
+  flex: none;
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: #7dd3fc;
+}
+.sw-ws-hover-title {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #f4f4f5;
+}
+.sw-ws-hover-sub {
+  flex: none;
+  font-size: 10.5px;
+  color: #b4b4be;
+  white-space: nowrap;
+}
+.sw-ws-hover-more {
+  font-size: 11px;
+  line-height: 15px;
+  color: #a1a1aa;
+  padding-left: 11px;
+}
+
 @media (prefers-reduced-motion: reduce) {
   :where(.sw-backdrop, .sw-settings) * {
     transition: none !important;
+    animation: none !important;
+  }
+  .sw-ws-spinner {
     animation: none !important;
   }
 }

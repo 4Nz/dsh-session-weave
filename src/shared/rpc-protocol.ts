@@ -374,6 +374,7 @@ export interface SettingsPayloadDto {
   llmSweepIntervalMin: number;
   showSidebarTags: boolean;
   showHoverSummary: boolean;
+  showWorkspaceRunning: boolean;
   customKeywords: string[];
   optOutWorkspaces: string[];
   defaultMaxHops: 1 | 2;

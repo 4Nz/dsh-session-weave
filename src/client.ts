@@ -11,13 +11,23 @@ import {
   type InputActionsLike,
 } from "./client/rpc.js";
 import {
+  computeWorkspaceRunningSessions,
   findClosestComposerCard,
   findClosestSessionRow,
+  findClosestWorkspaceRow,
   findSessionRowById,
   findViewOptionsMenuViewport,
+  findWorkspaceHoverContent,
+  findWorkspaceRows,
   isSessionArchivedInHost,
   openSessionSafely,
   resolveActiveSessionId,
+  type HostSessionStatusLike,
+  type HostSessionsSnapshotLike,
+  type HostWorkspacesSnapshotLike,
+  type WorkspaceHoverCardMatch,
+  type WorkspaceRowMatch,
+  type WorkspaceRunningSummary,
 } from "./client/host-dom-adapter.js";
 import {
   detectChineseLocale,
@@ -83,10 +93,7 @@ interface ClientContextLike {
   commandUi?: DshCommandUiServiceLike;
   uiWorkspace?: { openSession?(sessionId: string): void };
   sessions?: {
-    list?: ObservableLike<{
-      phase: string;
-      byId: Record<string, { retainedBy?: Readonly<Record<string, number | undefined>> }>;
-    }>;
+    list?: ObservableLike<HostSessionsSnapshotLike>;
   };
   layout?: {
     panelInfo?: ObservableLike<{ activePanelId: string | null }>;
@@ -142,6 +149,7 @@ function GraphIconSvg(props: { size?: number }) {
 
 const SIDEBAR_TAGS_STORAGE_KEY = "sw:showSidebarTags";
 const HOVER_SUMMARY_STORAGE_KEY = "sw:showHoverSummary";
+const WORKSPACE_RUNNING_STORAGE_KEY = "sw:showWorkspaceRunning";
 
 const ROW_TAG_DOT_COLOR: Record<string, string> = {
   service: "var(--sw-service)",
@@ -153,6 +161,7 @@ const ROW_TAG_DOT_COLOR: Record<string, string> = {
 interface SidebarPrefsSnapshot {
   showSidebarTags: boolean;
   showHoverSummary: boolean;
+  showWorkspaceRunning: boolean;
 }
 
 function readStoredBool(key: string, fallback: boolean): boolean {
@@ -182,6 +191,7 @@ function createSidebarPrefsStore(rpc?: DshRpcClient) {
   let snapshot: SidebarPrefsSnapshot = {
     showSidebarTags: readStoredBool(SIDEBAR_TAGS_STORAGE_KEY, true),
     showHoverSummary: readStoredBool(HOVER_SUMMARY_STORAGE_KEY, true),
+    showWorkspaceRunning: readStoredBool(WORKSPACE_RUNNING_STORAGE_KEY, true),
   };
   const listeners = new Set<() => void>();
   const emit = () => {
@@ -196,10 +206,25 @@ function createSidebarPrefsStore(rpc?: DshRpcClient) {
       typeof patch.showHoverSummary === "boolean"
         ? patch.showHoverSummary
         : snapshot.showHoverSummary;
-    if (nextTags === snapshot.showSidebarTags && nextHover === snapshot.showHoverSummary) return;
-    snapshot = { showSidebarTags: nextTags, showHoverSummary: nextHover };
+    const nextWsRunning =
+      typeof patch.showWorkspaceRunning === "boolean"
+        ? patch.showWorkspaceRunning
+        : snapshot.showWorkspaceRunning;
+    if (
+      nextTags === snapshot.showSidebarTags &&
+      nextHover === snapshot.showHoverSummary &&
+      nextWsRunning === snapshot.showWorkspaceRunning
+    ) {
+      return;
+    }
+    snapshot = {
+      showSidebarTags: nextTags,
+      showHoverSummary: nextHover,
+      showWorkspaceRunning: nextWsRunning,
+    };
     writeStoredBool(SIDEBAR_TAGS_STORAGE_KEY, nextTags);
     writeStoredBool(HOVER_SUMMARY_STORAGE_KEY, nextHover);
+    writeStoredBool(WORKSPACE_RUNNING_STORAGE_KEY, nextWsRunning);
     emit();
   };
   return {
@@ -216,11 +241,19 @@ function createSidebarPrefsStore(rpc?: DshRpcClient) {
     setShowHoverSummary(next: boolean) {
       applyLocal({ showHoverSummary: next });
     },
-    syncFromSettings(s?: { showSidebarTags?: boolean; showHoverSummary?: boolean }) {
+    setShowWorkspaceRunning(next: boolean) {
+      applyLocal({ showWorkspaceRunning: next });
+    },
+    syncFromSettings(s?: {
+      showSidebarTags?: boolean;
+      showHoverSummary?: boolean;
+      showWorkspaceRunning?: boolean;
+    }) {
       if (!s) return;
       applyLocal({
         showSidebarTags: s.showSidebarTags,
         showHoverSummary: s.showHoverSummary,
+        showWorkspaceRunning: s.showWorkspaceRunning,
       });
     },
     toggleSidebarTags() {
@@ -232,6 +265,11 @@ function createSidebarPrefsStore(rpc?: DshRpcClient) {
       const next = !snapshot.showHoverSummary;
       applyLocal({ showHoverSummary: next });
       void callWeaveRpc(rpc, "settings_update", { showHoverSummary: next });
+    },
+    toggleWorkspaceRunning() {
+      const next = !snapshot.showWorkspaceRunning;
+      applyLocal({ showWorkspaceRunning: next });
+      void callWeaveRpc(rpc, "settings_update", { showWorkspaceRunning: next });
     },
   };
 }
@@ -764,6 +802,56 @@ function MenuSummaryIcon() {
   );
 }
 
+function MenuWorkspaceRunningIcon() {
+  return React.createElement(
+    "svg",
+    { viewBox: "0 0 16 16", width: 14, height: 14, fill: "none", "aria-hidden": true },
+    React.createElement("circle", {
+      cx: 8,
+      cy: 8,
+      r: 5.5,
+      stroke: "currentColor",
+      strokeOpacity: 0.28,
+      strokeWidth: 1.5,
+    }),
+    React.createElement("path", {
+      d: "M8 2.5A5.5 5.5 0 0 1 13.5 8",
+      stroke: "currentColor",
+      strokeWidth: 1.5,
+      strokeLinecap: "round",
+    }),
+  );
+}
+
+function WorkspaceSpinnerSvg(props: { size?: number }) {
+  const s = props.size ?? 11;
+  return React.createElement(
+    "svg",
+    {
+      className: "sw-ws-spinner",
+      viewBox: "0 0 16 16",
+      width: s,
+      height: s,
+      fill: "none",
+      "aria-hidden": true,
+    },
+    React.createElement("circle", {
+      cx: 8,
+      cy: 8,
+      r: 5.8,
+      stroke: "currentColor",
+      strokeOpacity: 0.24,
+      strokeWidth: 1.9,
+    }),
+    React.createElement("path", {
+      d: "M8 2.2A5.8 5.8 0 0 1 13.8 8",
+      stroke: "currentColor",
+      strokeWidth: 1.9,
+      strokeLinecap: "round",
+    }),
+  );
+}
+
 function MenuCheckIcon() {
   return React.createElement(
     "svg",
@@ -866,9 +954,304 @@ function WeaveViewOptionsMenuInjector(props: {
           prefs.showHoverSummary ? React.createElement(MenuCheckIcon) : null,
         ),
       ),
+      React.createElement(
+        "button",
+        {
+          type: "button",
+          role: "menuitemcheckbox",
+          "aria-checked": prefs.showWorkspaceRunning,
+          className: "sw-vopt-item",
+          onClick: (e: React.MouseEvent) => {
+            e.stopPropagation();
+            props.sidebarPrefs.toggleWorkspaceRunning();
+          },
+        },
+        React.createElement(
+          "span",
+          { className: "sw-vopt-icon" },
+          React.createElement(MenuWorkspaceRunningIcon),
+        ),
+        React.createElement("span", { className: "sw-vopt-text" }, "工作区运行状态"),
+        React.createElement(
+          "span",
+          { className: "sw-vopt-check" },
+          prefs.showWorkspaceRunning ? React.createElement(MenuCheckIcon) : null,
+        ),
+      ),
     ),
     viewportEl,
   );
+}
+
+function useOptionalObservable<T>(obs?: ObservableLike<T>): T | undefined {
+  const subscribe = React.useCallback(
+    (onStoreChange: () => void) => {
+      if (!obs || typeof obs.subscribe !== "function") return () => {};
+      return obs.subscribe(onStoreChange);
+    },
+    [obs],
+  );
+  const getSnapshot = React.useCallback(
+    () => (obs && typeof obs.getSnapshot === "function" ? obs.getSnapshot() : undefined),
+    [obs],
+  );
+  return React.useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+}
+
+function resolveHoverSummary(
+  hoverCard: WorkspaceHoverCardMatch,
+  hoveredKey: string | null,
+  runningMap: Map<string, WorkspaceRunningSummary>,
+): WorkspaceRunningSummary | null {
+  if (hoveredKey !== null) {
+    const direct = runningMap.get(hoveredKey);
+    if (direct) {
+      if (!hoverCard.titleText || !direct.title || direct.title === hoverCard.titleText) {
+        return direct;
+      }
+    }
+  }
+  const normalizedPath = hoverCard.pathText.replace(/^~/, "");
+  for (const summary of runningMap.values()) {
+    if (hoverCard.titleText && summary.title === hoverCard.titleText) {
+      if (!normalizedPath || !summary.cwd || summary.cwd.endsWith(normalizedPath)) {
+        return summary;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * 零侵入工作区运行态增强：
+ * 1) 在有运行中会话的工作区行尾注入紧凑胶囊（旋转微圆环 + 运行数量，Hover 时自动让位给原生操作按钮）
+ * 2) 在工作区右侧 HoverCard 中追加正在运行的会话概览
+ */
+function WeaveWorkspaceRunningOverlay(props: {
+  ctx: ClientContextLike;
+  sidebarPrefs: ReturnType<typeof createSidebarPrefsStore>;
+  getBrand: () => BrandNames;
+}) {
+  const prefs = React.useSyncExternalStore(
+    props.sidebarPrefs.subscribe,
+    props.sidebarPrefs.getSnapshot,
+  );
+  const enabled = prefs.showWorkspaceRunning;
+
+  const workspacesObs = React.useMemo(() => {
+    try {
+      const ws = props.ctx.get?.("workspaces") as
+        | { list?: ObservableLike<HostWorkspacesSnapshotLike> }
+        | undefined;
+      return ws?.list;
+    } catch {
+      return undefined;
+    }
+  }, [props.ctx]);
+
+  const sessionStatusObs = React.useMemo(() => {
+    try {
+      const uiSession = props.ctx.get?.("uiSession") as
+        | { sessionStatus?: ObservableLike<ReadonlyMap<string, HostSessionStatusLike>> }
+        | undefined;
+      return uiSession?.sessionStatus;
+    } catch {
+      return undefined;
+    }
+  }, [props.ctx]);
+
+  const sessionsList = useOptionalObservable(props.ctx.sessions?.list);
+  const workspacesList = useOptionalObservable(workspacesObs);
+  const sessionStatuses = useOptionalObservable(sessionStatusObs);
+
+  const runningMap = React.useMemo(
+    () =>
+      enabled
+        ? computeWorkspaceRunningSessions(sessionsList, workspacesList, sessionStatuses)
+        : new Map<string, WorkspaceRunningSummary>(),
+    [enabled, sessionsList, workspacesList, sessionStatuses],
+  );
+
+  const hasRunning = runningMap.size > 0;
+  const [workspaceRows, setWorkspaceRows] = React.useState<WorkspaceRowMatch[]>([]);
+  const [hoverCard, setHoverCard] = React.useState<WorkspaceHoverCardMatch | null>(null);
+  const hoveredKeyRef = React.useRef<string | null>(null);
+
+  React.useEffect(() => {
+    if (!enabled || !hasRunning || typeof document === "undefined") {
+      setWorkspaceRows([]);
+      setHoverCard(null);
+      return;
+    }
+
+    let rafId = 0;
+    let throttleTimer: ReturnType<typeof setTimeout> | null = null;
+    const syncDom = () => {
+      rafId = 0;
+      const nextRows = findWorkspaceRows();
+      setWorkspaceRows((prev) => {
+        if (
+          prev.length === nextRows.length &&
+          prev.every((p, i) => p.key === nextRows[i]!.key && p.el === nextRows[i]!.el)
+        ) {
+          return prev;
+        }
+        return nextRows;
+      });
+      const nextHover = findWorkspaceHoverContent();
+      setHoverCard((prev) => {
+        if (
+          prev?.contentEl === nextHover?.contentEl &&
+          prev?.titleText === nextHover?.titleText &&
+          prev?.pathText === nextHover?.pathText
+        ) {
+          return prev;
+        }
+        return nextHover;
+      });
+    };
+
+    const scheduleImmediate = () => {
+      if (rafId) return;
+      rafId = requestAnimationFrame(syncDom);
+    };
+
+    const scheduleThrottled = () => {
+      if (throttleTimer) return;
+      throttleTimer = setTimeout(() => {
+        throttleTimer = null;
+        scheduleImmediate();
+      }, 180);
+    };
+
+    syncDom();
+
+    const onMouseOver = (e: MouseEvent) => {
+      const hit = findClosestWorkspaceRow(e.target);
+      if (hit) {
+        hoveredKeyRef.current = hit.key;
+      }
+    };
+    document.addEventListener("mouseover", onMouseOver, true);
+
+    const bodyObs =
+      typeof MutationObserver !== "undefined"
+        ? new MutationObserver(scheduleImmediate)
+        : null;
+    bodyObs?.observe(document.body, { childList: true, subtree: false });
+
+    const sidebarTree =
+      document.querySelector('[role="tree"]') ??
+      document.querySelector('[data-row-key^="workspace:"]')?.parentElement ??
+      null;
+    const treeObs =
+      typeof MutationObserver !== "undefined"
+        ? new MutationObserver(scheduleThrottled)
+        : null;
+    treeObs?.observe(sidebarTree ?? document.body, { childList: true, subtree: true });
+
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      if (throttleTimer) clearTimeout(throttleTimer);
+      document.removeEventListener("mouseover", onMouseOver, true);
+      bodyObs?.disconnect();
+      treeObs?.disconnect();
+    };
+  }, [enabled, hasRunning]);
+
+  if (!enabled || !hasRunning || typeof createPortal !== "function") return null;
+
+  const isZh = props.getBrand().isZh;
+  const portals: React.ReactNode[] = [];
+
+  for (const row of workspaceRows) {
+    const summary = runningMap.get(row.key);
+    if (!summary || summary.count <= 0) continue;
+    const pillTitle = isZh
+      ? `${summary.count} 个会话正在运行`
+      : `${summary.count} running ${summary.count === 1 ? "session" : "sessions"}`;
+    portals.push(
+      createPortal(
+        React.createElement(
+          "span",
+          {
+            className: "sw-ws-running-pill",
+            title: pillTitle,
+            "aria-label": pillTitle,
+          },
+          React.createElement(WorkspaceSpinnerSvg, { size: 11 }),
+          React.createElement("span", null, summary.count),
+        ),
+        row.el,
+        `ws-pill:${row.key}`,
+      ),
+    );
+  }
+
+  if (hoverCard) {
+    const hoverSummary = resolveHoverSummary(hoverCard, hoveredKeyRef.current, runningMap);
+    if (hoverSummary && hoverSummary.sessions.length > 0) {
+      const maxVisible = 4;
+      const visible = hoverSummary.sessions.slice(0, maxVisible);
+      const hiddenCount = hoverSummary.sessions.length - visible.length;
+      portals.push(
+        createPortal(
+          React.createElement(
+            "div",
+            { className: "sw-ws-hover-running" },
+            React.createElement(
+              "div",
+              { className: "sw-ws-hover-head" },
+              React.createElement(WorkspaceSpinnerSvg, { size: 12 }),
+              React.createElement(
+                "span",
+                null,
+                isZh
+                  ? `正在运行 · ${hoverSummary.count}`
+                  : `Running · ${hoverSummary.count}`,
+              ),
+            ),
+            React.createElement(
+              "div",
+              { className: "sw-ws-hover-list" },
+              visible.map((s) => {
+                const label =
+                  s.title || (isZh ? "未命名会话" : "Untitled session");
+                const subText =
+                  s.runningSubagentCount > 0
+                    ? isZh
+                      ? `${s.runningSubagentCount} 子智能体`
+                      : `${s.runningSubagentCount} sub`
+                    : null;
+                return React.createElement(
+                  "div",
+                  { key: s.id, className: "sw-ws-hover-item" },
+                  React.createElement("span", { className: "sw-ws-hover-dot" }),
+                  React.createElement("span", { className: "sw-ws-hover-title" }, label),
+                  subText
+                    ? React.createElement("span", { className: "sw-ws-hover-sub" }, subText)
+                    : null,
+                );
+              }),
+            ),
+            hiddenCount > 0
+              ? React.createElement(
+                  "div",
+                  { className: "sw-ws-hover-more" },
+                  isZh
+                    ? `还有 ${hiddenCount} 个运行中会话…`
+                    : `+${hiddenCount} more running…`,
+                )
+              : null,
+          ),
+          hoverCard.contentEl,
+          `ws-hover:${hoverSummary.workspaceKey}`,
+        ),
+      );
+    }
+  }
+
+  return React.createElement(React.Fragment, null, portals);
 }
 
 function MenuShieldIcon() {
@@ -1460,8 +1843,14 @@ export function apply(ctx: ClientContextLike): void {
     return getBrandNames(detectChineseLocale(hint));
   };
 
-  // 启动时从后端设置同步侧栏增强开关（会话标签 / 悬停 AI 摘要）
-  void callWeaveRpc<{ settings?: { showSidebarTags?: boolean; showHoverSummary?: boolean } }>(
+  // 启动时从后端设置同步侧栏增强开关（会话标签 / 悬停 AI 摘要 / 工作区运行状态）
+  void callWeaveRpc<{
+    settings?: {
+      showSidebarTags?: boolean;
+      showHoverSummary?: boolean;
+      showWorkspaceRunning?: boolean;
+    };
+  }>(
     rpc,
     "settings_get",
     {},
@@ -1670,6 +2059,11 @@ export function apply(ctx: ClientContextLike): void {
             sidebarPrefs: overlayProps.sidebarPrefs,
             getBrand,
           }),
+          React.createElement(WeaveWorkspaceRunningOverlay, {
+            ctx,
+            sidebarPrefs: overlayProps.sidebarPrefs,
+            getBrand,
+          }),
           React.createElement(WeaveTagEditorPopover, {
             rpc: overlayProps.rpc,
             tagEditor: overlayProps.tagEditor,
@@ -1708,6 +2102,7 @@ export function apply(ctx: ClientContextLike): void {
           },
           onSidebarTagsChange: (show: boolean) => sidebarPrefs.setShowSidebarTags(show),
           onHoverSummaryChange: (show: boolean) => sidebarPrefs.setShowHoverSummary(show),
+          onWorkspaceRunningChange: (show: boolean) => sidebarPrefs.setShowWorkspaceRunning(show),
         }),
       },
       WeaveSettingsPanel,

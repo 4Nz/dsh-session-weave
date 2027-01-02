@@ -71,6 +71,7 @@ export function WeaveSettingsPanel(props: {
   onCacheInvalidate?: () => void;
   onSidebarTagsChange?: (show: boolean) => void;
   onHoverSummaryChange?: (show: boolean) => void;
+  onWorkspaceRunningChange?: (show: boolean) => void;
 }) {
   const brand = props.getBrand ? props.getBrand() : getBrandNames(detectChineseLocale());
   const isZh = brand.isZh;
@@ -150,6 +151,9 @@ export function WeaveSettingsPanel(props: {
         }
         if (typeof patch.showHoverSummary === "boolean") {
           props.onHoverSummaryChange?.(patch.showHoverSummary);
+        }
+        if (typeof patch.showWorkspaceRunning === "boolean") {
+          props.onWorkspaceRunningChange?.(patch.showWorkspaceRunning);
         }
         props.onCacheInvalidate?.();
         setNotice({ tone: "success", text: successMsg });
@@ -470,6 +474,46 @@ export function WeaveSettingsPanel(props: {
                         : isZh
                           ? "已关闭悬停摘要显示"
                           : "Hover summaries hidden",
+                    ),
+                }),
+              ),
+            ),
+            React.createElement(
+              "div",
+              { className: "sw-set-row" },
+              React.createElement(
+                "div",
+                { className: "sw-set-row-main" },
+                React.createElement(
+                  "div",
+                  { className: "sw-set-row-title" },
+                  isZh ? "工作区运行状态" : "Show running sessions on workspaces",
+                ),
+                React.createElement(
+                  "div",
+                  { className: "sw-set-row-sub" },
+                  isZh
+                    ? "在工作区列表显示正在运行的会话数量，并在悬停卡中预览运行中会话"
+                    : "Show running session count on workspace rows and preview them on hover",
+                ),
+              ),
+              React.createElement(
+                "div",
+                { className: "sw-set-row-ctrl" },
+                React.createElement(ToggleSwitch, {
+                  label: isZh ? "工作区运行状态" : "Show running sessions on workspaces",
+                  checked: settings.showWorkspaceRunning ?? true,
+                  disabled: busy,
+                  onChange: (next) =>
+                    void updateSettings(
+                      { showWorkspaceRunning: next },
+                      next
+                        ? isZh
+                          ? "已开启工作区运行状态显示"
+                          : "Workspace running indicator enabled"
+                        : isZh
+                          ? "已关闭工作区运行状态显示"
+                          : "Workspace running indicator hidden",
                     ),
                 }),
               ),
