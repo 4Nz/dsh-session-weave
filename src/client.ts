@@ -654,15 +654,14 @@ function WeaveRowInlineTags(props: {
   const anchorRef = React.useRef<HTMLSpanElement | null>(null);
   const [rowEl, setRowEl] = React.useState<HTMLElement | null>(null);
 
-  React.useLayoutEffect(() => {
-    const matched = findClosestSessionRow(anchorRef.current, props.sessionId);
-    setRowEl((prev) => (prev === matched ? prev : matched));
-  }, [props.sessionId, showTags]);
-
   const hoverVersion = React.useSyncExternalStore(
     props.hoverCache.subscribe,
     props.hoverCache.getVersion,
   );
+  React.useLayoutEffect(() => {
+    const matched = findClosestSessionRow(anchorRef.current, props.sessionId);
+    setRowEl((prev) => (prev === matched ? prev : matched));
+  }, [props.sessionId, showTags, hoverVersion]);
   React.useEffect(() => {
     if (showTags) props.hoverCache.ensure(props.sessionId);
   }, [showTags, props.sessionId, props.hoverCache, hoverVersion]);
@@ -1806,12 +1805,76 @@ export function apply(ctx: ClientContextLike): void {
   ctx.effect?.(() => disposeThemeSync);
   const rpc = ctx.connection?.rpc;
   const hoverCache = createHoverMetaCache(rpc);
+  ctx.effect?.(() => () => hoverCache.dispose());
   const sidebarPrefs = createSidebarPrefsStore(rpc);
   const controller = createOverlayController();
   const pageController = createOverlayController();
   const tagEditor = createTagEditorController();
   const composerBridge = createComposerBridge();
   const composerRefs = createComposerRefsStore(rpc);
+
+  // 监听宿主会话列表变化：新会话落库、轮次结束(running:true->false)、标题生成/变更后延迟刷新侧栏标签缓存
+  const sessionsListObs = ctx.sessions?.list;
+  if (sessionsListObs && typeof sessionsListObs.subscribe === "function") {
+    type SessionSignal = { running: boolean; title: string; updatedAt: number; blank: boolean };
+    const prevSignals = new Map<string, SessionSignal>();
+    const captureSignals = (snap: HostSessionsSnapshotLike | undefined, notifyChanges: boolean) => {
+      const byId = snap?.byId;
+      if (!byId || typeof byId !== "object") return;
+      const liveIds = new Set<string>();
+      for (const [sid, raw] of Object.entries(byId)) {
+        if (!sid || !raw) continue;
+        liveIds.add(sid);
+        const cur: SessionSignal = {
+          running: raw.running === true,
+          title: typeof raw.title === "string" ? raw.title.trim() : "",
+          updatedAt: typeof raw.updatedAt === "number" ? raw.updatedAt : 0,
+          blank: raw.blank === true,
+        };
+        const prev = prevSignals.get(sid);
+        prevSignals.set(sid, cur);
+        if (!notifyChanges || !hoverCache.has(sid)) continue;
+        const becameNonBlank = Boolean(prev?.blank && !cur.blank);
+        const finishedRunning = Boolean(prev?.running && !cur.running);
+        const titleChanged = Boolean(cur.title && prev && cur.title !== prev.title);
+        const updatedWhileIdle = Boolean(prev && cur.updatedAt > prev.updatedAt && !cur.running);
+        const newlyObserved = !prev && !cur.blank;
+        if (becameNonBlank || finishedRunning || titleChanged || updatedWhileIdle || newlyObserved) {
+          hoverCache.scheduleInvalidate(sid, 2200);
+        }
+      }
+      for (const oldSid of prevSignals.keys()) {
+        if (!liveIds.has(oldSid)) prevSignals.delete(oldSid);
+      }
+    };
+    try {
+      captureSignals(sessionsListObs.getSnapshot?.(), false);
+    } catch {
+      // Ignore initial snapshot read error
+    }
+    const offSessionsList = sessionsListObs.subscribe(() => {
+      try {
+        captureSignals(sessionsListObs.getSnapshot?.(), true);
+      } catch {
+        // Ignore snapshot diff error
+      }
+    });
+    if (typeof offSessionsList === "function") {
+      ctx.effect?.(() => offSessionsList);
+    }
+  }
+
+  // 低频兜底刷新：后台空闲 AI 摘要/标签与 Conch 同步完成后，自动补齐侧栏已渲染但尚缺标签的会话
+  if (typeof setInterval === "function") {
+    const missingTagsTimer = setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      const prefs = sidebarPrefs.getSnapshot();
+      if (!prefs.showSidebarTags && !prefs.showHoverSummary) return;
+      hoverCache.refreshStaleMissing(60_000, 20);
+    }, 60_000);
+    (missingTagsTimer as { unref?: () => void } | null)?.unref?.();
+    ctx.effect?.(() => () => clearInterval(missingTagsTimer));
+  }
 
   // 接入 DSH 宿主 locale 服务（可选，不存在时自动回落 html[lang] / navigator.language）
   const LOCALE_NS = "session-weave";

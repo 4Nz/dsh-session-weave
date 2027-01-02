@@ -314,6 +314,7 @@ export function createHoverMetaCache(rpc: DshRpcClient | undefined) {
   const pending = new Set<string>();
   const refetchAfter = new Set<string>();
   const itemGen = new Map<string, number>();
+  const delayedTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const listeners = new Set<() => void>();
   let flushScheduled = false;
   let version = 0;
@@ -354,6 +355,18 @@ export function createHoverMetaCache(rpc: DshRpcClient | undefined) {
     if (pending.has(sessionId)) return;
     pending.add(sessionId);
     scheduleFlush();
+  };
+
+  const invalidateNow = (sessionId: string) => {
+    if (!sessionId) return;
+    const prevTimer = delayedTimers.get(sessionId);
+    if (prevTimer) {
+      clearTimeout(prevTimer);
+      delayedTimers.delete(sessionId);
+    }
+    itemGen.set(sessionId, (itemGen.get(sessionId) ?? 0) + 1);
+    // 保留旧缓存值直至新数据返回，避免侧栏行高 54px→32px→54px 闪烁，同时立刻触发后台刷新
+    queueFetch(sessionId);
   };
 
   const flush = () => {
@@ -419,6 +432,9 @@ export function createHoverMetaCache(rpc: DshRpcClient | undefined) {
       };
     },
     getVersion: () => version,
+    has(sessionId: string): boolean {
+      return Boolean(sessionId && (cache.has(sessionId) || inflight.has(sessionId) || pending.has(sessionId)));
+    },
     get(sessionId: string): HoverMetaItem | null | undefined {
       return cache.get(sessionId);
     },
@@ -429,7 +445,7 @@ export function createHoverMetaCache(rpc: DshRpcClient | undefined) {
       pending.add(sessionId);
       scheduleFlush();
     },
-    /** 悬停懒复查：若缓存为空或仍为规则摘要且距上次拉取已过 maxAgeMs，静默复查是否已生成后台 AI 摘要 */
+    /** 悬停懒复查：缓存为空、暂无标签或仍为规则摘要且距上次拉取已过阈值时，静默复查最新标签与 AI 摘要 */
     refreshIfStale(sessionId: string, maxAgeMs = 30_000): void {
       if (!sessionId) return;
       if (!cache.has(sessionId)) {
@@ -437,23 +453,68 @@ export function createHoverMetaCache(rpc: DshRpcClient | undefined) {
         return;
       }
       const cur = cache.get(sessionId);
-      if (cur && cur.summary && cur.summarySource === "llm") return;
+      const hasTags = Boolean(cur && (cur.tags.length > 0 || (cur.agents && cur.agents.length > 0)));
+      const hasLlmSummary = Boolean(cur && cur.summary && cur.summarySource === "llm");
+      if (hasLlmSummary && hasTags) return;
+      const effectiveAgeMs = cur === null ? Math.min(maxAgeMs, 8_000) : maxAgeMs;
       const last = fetchedAt.get(sessionId) ?? 0;
-      if (Date.now() - last < maxAgeMs) return;
+      if (Date.now() - last < effectiveAgeMs) return;
       queueFetch(sessionId);
     },
+    /** 低频兜底刷新：仅针对已渲染过但仍缺失标签（或尚未索引/未出 AI 摘要）的会话合批复查 */
+    refreshStaleMissing(maxAgeMs = 60_000, limit = 20): number {
+      const now = Date.now();
+      let queued = 0;
+      // 优先复查最近加入缓存（通常位于侧栏顶部）的会话
+      const entries = [...cache.entries()].reverse();
+      for (const [sid, cur] of entries) {
+        if (queued >= limit) break;
+        if (inflight.has(sid) || pending.has(sid)) continue;
+        const hasTags = Boolean(cur && (cur.tags.length > 0 || (cur.agents && cur.agents.length > 0)));
+        const hasLlmSummary = Boolean(cur && cur.summary && cur.summarySource === "llm");
+        if (hasTags && hasLlmSummary) continue;
+        const last = fetchedAt.get(sid) ?? 0;
+        const threshold =
+          cur === null
+            ? Math.min(maxAgeMs, 15_000)
+            : hasLlmSummary
+              ? maxAgeMs * 5
+              : maxAgeMs;
+        if (now - last < threshold) continue;
+        queueFetch(sid);
+        queued++;
+      }
+      return queued;
+    },
     invalidate(sessionId: string): void {
+      invalidateNow(sessionId);
+    },
+    /** 延迟防抖失效：用于宿主会话轮次结束/标题更新后，避开后端 1500ms 索引防抖再自动拉取最新标签 */
+    scheduleInvalidate(sessionId: string, delayMs = 2200): void {
       if (!sessionId) return;
-      itemGen.set(sessionId, (itemGen.get(sessionId) ?? 0) + 1);
-      // 保留旧缓存值直至新数据返回，避免侧栏行高 54px→32px→54px 闪烁，同时立刻触发后台刷新
-      queueFetch(sessionId);
+      const prev = delayedTimers.get(sessionId);
+      if (prev) clearTimeout(prev);
+      const timer = setTimeout(() => {
+        delayedTimers.delete(sessionId);
+        invalidateNow(sessionId);
+      }, delayMs);
+      (timer as { unref?: () => void } | null)?.unref?.();
+      delayedTimers.set(sessionId, timer);
     },
     invalidateAll(): void {
       globalEpoch++;
+      for (const t of delayedTimers.values()) clearTimeout(t);
+      delayedTimers.clear();
       cache.clear();
       fetchedAt.clear();
       refetchAfter.clear();
       notify();
+    },
+    dispose(): void {
+      for (const t of delayedTimers.values()) clearTimeout(t);
+      delayedTimers.clear();
+      pending.clear();
+      refetchAfter.clear();
     },
   };
 }
